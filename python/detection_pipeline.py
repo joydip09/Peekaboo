@@ -1,0 +1,544 @@
+"""PC-side face/cup detection for the Peekaboo ESP32-CAM stream.
+
+The ESP32-CAM only captures and transports JPEG frames. All detection runs on
+this PC. The detector classes are independent of the preview and can be used
+by another consumer through DetectionPipeline.detect().
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Callable, Iterable
+from urllib.error import URLError
+from urllib.parse import urlparse
+from urllib.request import urlopen
+
+import cv2
+import numpy as np
+
+try:
+    from .peekaboo_stream import MjpegStream
+except ImportError:  # Allow: python python/detection_pipeline.py
+    from peekaboo_stream import MjpegStream
+
+
+class Mode(str, Enum):
+    FACE = "face"
+    CUP = "cup"
+    BOTH = "both"
+
+
+@dataclass
+class ControlState:
+    mode: Mode = Mode.BOTH
+    confidence: float = 0.50
+    overlays: bool = True
+    torch_level: int = 0
+    save_snapshot: bool = False
+
+
+TARGET_OFFSET_CALLBACK_ENABLED = False
+TARGET_OFFSET_CALLBACK: Callable[[int, int], None] | None = None
+TORCH_CALLBACK_ENABLED = False
+TORCH_CALLBACK: Callable[[int], None] | None = None
+
+
+def send_target_offset(dx: int, dy: int) -> None:
+    """Optional external-controller hook; disabled until explicitly enabled."""
+
+    if TARGET_OFFSET_CALLBACK_ENABLED and TARGET_OFFSET_CALLBACK is not None:
+        TARGET_OFFSET_CALLBACK(int(dx), int(dy))
+
+
+def configure_target_offset_callback(
+    callback: Callable[[int, int], None] | None, enabled: bool = True
+) -> None:
+    """Install a future HTTP/WebSocket sender without changing the vision loop."""
+
+    global TARGET_OFFSET_CALLBACK, TARGET_OFFSET_CALLBACK_ENABLED
+    TARGET_OFFSET_CALLBACK = callback
+    TARGET_OFFSET_CALLBACK_ENABLED = enabled and callback is not None
+
+
+def set_torch_level(level: int) -> None:
+    """Send the torch slider value through the optional controller transport."""
+
+    if TORCH_CALLBACK_ENABLED and TORCH_CALLBACK is not None:
+        TORCH_CALLBACK(int(np.clip(level, 0, 100)))
+
+
+def configure_torch_callback(callback: Callable[[int], None] | None, enabled: bool = True) -> None:
+    """Install the future torch HTTP/WebSocket transport."""
+
+    global TORCH_CALLBACK, TORCH_CALLBACK_ENABLED
+    TORCH_CALLBACK = callback
+    TORCH_CALLBACK_ENABLED = enabled and callback is not None
+
+
+def http_torch_callback(stream_url: str) -> Callable[[int], None]:
+    """Create a small HTTP transport for the ESP32-CAM `/torch` endpoint."""
+
+    parsed = urlparse(stream_url)
+    base = f"{parsed.scheme or 'http'}://{parsed.netloc}"
+
+    def send(level: int) -> None:
+        try:
+            with urlopen(f"{base}/torch?level={int(level)}", timeout=0.75) as response:
+                response.read(128)
+        except (OSError, URLError) as error:
+            print(f"torch_control_error={error}", flush=True)
+
+    return send
+
+
+class TrackingStatus(str, Enum):
+    DETECTED = "DETECTED"
+    TRACKED = "TRACKED"
+    LOST = "LOST"
+
+
+@dataclass(frozen=True)
+class Detection:
+    label: str
+    confidence: float
+    # x, y, width, height in source-frame pixels.
+    bbox: tuple[int, int, int, int]
+    track_id: int | str | None = None
+
+    @property
+    def center(self) -> tuple[int, int]:
+        x, y, width, height = self.bbox
+        return x + width // 2, y + height // 2
+
+
+def relative_offset(
+    frame_size: tuple[int, int], center: tuple[int, int]
+) -> tuple[int, int]:
+    """Return target center offset (dx, dy) from the frame center."""
+
+    width, height = frame_size
+    return center[0] - width // 2, center[1] - height // 2
+
+
+class FaceDetector:
+    """OpenCV Haar face detector with a normalized heuristic score.
+
+    Haar cascades do not produce calibrated probabilities. The level weight is
+    normalized only for display and ranking; it should not be treated as a
+    probability threshold equivalent to a neural detector confidence.
+    """
+
+    def __init__(self, scale_factor: float = 1.1, min_neighbors: int = 8, min_size: int = 80) -> None:
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        self.cascade = cv2.CascadeClassifier(cascade_path)
+        if self.cascade.empty():
+            raise RuntimeError(f"Could not load face cascade: {cascade_path}")
+        self.scale_factor = scale_factor
+        self.min_neighbors = min_neighbors
+        self.min_size = (min_size, min_size)
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.equalizeHist(gray)
+        rectangles, _, weights = self.cascade.detectMultiScale3(
+            gray,
+            scaleFactor=self.scale_factor,
+            minNeighbors=self.min_neighbors,
+            minSize=self.min_size,
+            flags=cv2.CASCADE_SCALE_IMAGE,
+            outputRejectLevels=True,
+        )
+        detections: list[Detection] = []
+        for rectangle, weight in zip(rectangles, weights):
+            # Haar weights are not probabilities; clamp a readable score.
+            score = float(np.clip((float(weight) + 1.0) / 2.0, 0.0, 1.0))
+            x, y, width, height = (int(value) for value in rectangle)
+            detections.append(Detection("face", score, (x, y, width, height)))
+        return detections
+
+
+class CupDetector:
+    """Ultralytics Nano detector restricted to the COCO cup class."""
+
+    COCO_CUP_CLASS = 41
+
+    def __init__(self, model_path: str = "yolo11n.pt", confidence: float = 0.50) -> None:
+        try:
+            from ultralytics import YOLO
+        except ImportError as error:
+            raise RuntimeError(
+                "Cup detection requires ultralytics. Install python/requirements.txt."
+            ) from error
+        self.model = YOLO(model_path)
+        self.confidence = confidence
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        results = self.model.predict(
+            source=frame,
+            conf=self.confidence,
+            classes=[self.COCO_CUP_CLASS],
+            verbose=False,
+        )
+        detections: list[Detection] = []
+        for result in results:
+            if result.boxes is None:
+                continue
+            for box, score in zip(result.boxes.xyxy.cpu().numpy(), result.boxes.conf.cpu().numpy()):
+                x1, y1, x2, y2 = (int(round(value)) for value in box)
+                detections.append(
+                    Detection(
+                        "cup",
+                        float(score),
+                        (x1, y1, max(1, x2 - x1), max(1, y2 - y1)),
+                    )
+                )
+        return detections
+
+    def track(self, frame: np.ndarray) -> list[Detection]:
+        """Track cup detections with Ultralytics' persistent ByteTrack IDs."""
+
+        results = self.model.track(
+            source=frame,
+            persist=True,
+            tracker="bytetrack.yaml",
+            conf=self.confidence,
+            classes=[self.COCO_CUP_CLASS],
+            verbose=False,
+        )
+        detections: list[Detection] = []
+        for result in results:
+            if result.boxes is None:
+                continue
+            ids = result.boxes.id
+            for index, (box, score) in enumerate(
+                zip(result.boxes.xyxy.cpu().numpy(), result.boxes.conf.cpu().numpy())
+            ):
+                x1, y1, x2, y2 = (int(round(value)) for value in box)
+                track_id = None if ids is None else int(ids[index].item())
+                detections.append(
+                    Detection(
+                        "cup",
+                        float(score),
+                        (x1, y1, max(1, x2 - x1), max(1, y2 - y1)),
+                        track_id=track_id,
+                    )
+                )
+        return detections
+
+
+class DetectionPipeline:
+    """Select face, cup, or both detectors without coupling to display code."""
+
+    def __init__(
+        self,
+        *,
+        face_detector: FaceDetector | None = None,
+        cup_detector: CupDetector | None = None,
+        cup_model: str = "yolo11n.pt",
+        cup_confidence: float = 0.50,
+    ) -> None:
+        self.face_detector = face_detector or FaceDetector()
+        self.cup_detector = cup_detector
+        self.cup_model = cup_model
+        self.cup_confidence = cup_confidence
+
+    def _get_cup_detector(self) -> CupDetector:
+        if self.cup_detector is None:
+            print(f"Loading cup detector: {self.cup_model}", flush=True)
+            self.cup_detector = CupDetector(self.cup_model, self.cup_confidence)
+        return self.cup_detector
+
+    def set_confidence(self, confidence: float) -> None:
+        self.cup_confidence = float(np.clip(confidence, 0.01, 0.99))
+        if self.cup_detector is not None:
+            self.cup_detector.confidence = self.cup_confidence
+
+    def detect(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
+        detections: list[Detection] = []
+        if mode in (Mode.FACE, Mode.BOTH):
+            detections.extend(self.face_detector.detect(frame))
+        if mode in (Mode.CUP, Mode.BOTH):
+            detections.extend(self._get_cup_detector().detect(frame))
+        return detections
+
+    def track(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
+        """Run detectors while preserving YOLO tracker IDs for cups."""
+        detections: list[Detection] = []
+        if mode in (Mode.FACE, Mode.BOTH):
+            detections.extend(self.face_detector.detect(frame))
+        if mode in (Mode.CUP, Mode.BOTH):
+            detections.extend(self._get_cup_detector().track(frame))
+        return detections
+
+
+class RoiTracker:
+    """Interactive CSRT tracker for pens and other non-COCO targets."""
+
+    def __init__(self, tracker_id: str = "roi-1") -> None:
+        self.tracker_id = tracker_id
+        self._tracker = None
+        self._bbox: tuple[int, int, int, int] | None = None
+        self.status = TrackingStatus.LOST
+        self._fresh = False
+
+    @staticmethod
+    def _new_tracker():
+        creator = getattr(cv2, "TrackerCSRT_create", None)
+        if creator is not None:
+            return creator()
+        legacy = getattr(cv2, "legacy", None)
+        if legacy is not None and hasattr(legacy, "TrackerCSRT_create"):
+            return legacy.TrackerCSRT_create()
+        raise RuntimeError(
+            "CSRT is unavailable. Install opencv-contrib-python instead of opencv-python."
+        )
+
+    @property
+    def active(self) -> bool:
+        return self._tracker is not None
+
+    @property
+    def center(self) -> tuple[int, int] | None:
+        if self._bbox is None:
+            return None
+        x, y, width, height = self._bbox
+        return x + width // 2, y + height // 2
+
+    def select(self, frame: np.ndarray, window: str) -> bool:
+        """Block for an interactive ROI selection and initialize CSRT."""
+        x, y, width, height = cv2.selectROI(window, frame, fromCenter=False, showCrosshair=True)
+        if width <= 0 or height <= 0:
+            return False
+        self._tracker = self._new_tracker()
+        self._bbox = (int(x), int(y), int(width), int(height))
+        self._tracker.init(frame, self._bbox)
+        self.status = TrackingStatus.DETECTED
+        self._fresh = True
+        print(f"target={self.tracker_id} status=DETECTED center={self.center} bbox={self._bbox}", flush=True)
+        return True
+
+    def update(self, frame: np.ndarray) -> tuple[tuple[int, int, int, int] | None, TrackingStatus]:
+        if self._tracker is None:
+            return None, TrackingStatus.LOST
+        if self._fresh:
+            self._fresh = False
+            return self._bbox, TrackingStatus.DETECTED
+        ok, box = self._tracker.update(frame)
+        if ok:
+            self._bbox = tuple(int(round(value)) for value in box)
+            self.status = TrackingStatus.TRACKED
+        else:
+            self.status = TrackingStatus.LOST
+        return self._bbox, self.status
+
+    def clear(self) -> None:
+        self._tracker = None
+        self._bbox = None
+        self.status = TrackingStatus.LOST
+        self._fresh = False
+
+
+class ControlPanel:
+    """OpenCV trackbar panel for runtime vision and camera controls."""
+
+    WINDOW = "Peekaboo controls"
+
+    def __init__(self, state: ControlState) -> None:
+        self.state = state
+        self._last_torch = state.torch_level
+        cv2.namedWindow(self.WINDOW, cv2.WINDOW_NORMAL)
+        cv2.createTrackbar("Mode 0=face 1=cup 2=both", self.WINDOW, list(Mode).index(state.mode), 2, lambda _: None)
+        cv2.createTrackbar("Confidence %", self.WINDOW, int(state.confidence * 100), 99, lambda _: None)
+        cv2.createTrackbar("Overlays 0/1", self.WINDOW, int(state.overlays), 1, lambda _: None)
+        cv2.createTrackbar("Save snapshot", self.WINDOW, 0, 1, lambda _: None)
+        cv2.createTrackbar("Torch %", self.WINDOW, state.torch_level, 100, lambda _: None)
+
+    def read(self) -> ControlState:
+        mode_index = cv2.getTrackbarPos("Mode 0=face 1=cup 2=both", self.WINDOW)
+        confidence = max(0.01, cv2.getTrackbarPos("Confidence %", self.WINDOW) / 100.0)
+        torch_level = cv2.getTrackbarPos("Torch %", self.WINDOW)
+        self.state.mode = list(Mode)[min(mode_index, len(Mode) - 1)]
+        self.state.confidence = confidence
+        self.state.overlays = bool(cv2.getTrackbarPos("Overlays 0/1", self.WINDOW))
+        self.state.save_snapshot = bool(cv2.getTrackbarPos("Save snapshot", self.WINDOW))
+        if torch_level != self._last_torch:
+            self._last_torch = torch_level
+            self.state.torch_level = torch_level
+            set_torch_level(torch_level)
+        return self.state
+
+    def reset_snapshot_button(self) -> None:
+        cv2.setTrackbarPos("Save snapshot", self.WINDOW, 0)
+        self.state.save_snapshot = False
+
+    def close(self) -> None:
+        cv2.destroyWindow(self.WINDOW)
+
+
+
+def _draw_crosshair(image: np.ndarray, center: tuple[int, int], color: tuple[int, int, int]) -> None:
+    x, y = center
+    cv2.drawMarker(image, (x, y), color, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+
+
+def draw_detections(
+    frame: np.ndarray, detections: Iterable[Detection]
+) -> list[tuple[str, tuple[int, int], tuple[int, int]]]:
+    """Draw detections and return (label, center, relative offset) targets."""
+
+    height, width = frame.shape[:2]
+    frame_center = (width // 2, height // 2)
+    _draw_crosshair(frame, frame_center, (255, 255, 255))
+    targets = []
+    colors = {"face": (255, 160, 0), "cup": (0, 210, 0)}
+
+    for detection in detections:
+        x, y, box_width, box_height = detection.bbox
+        center = detection.center
+        offset = relative_offset((width, height), center)
+        color = colors.get(detection.label, (0, 255, 255))
+        cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
+        _draw_crosshair(frame, center, color)
+        label = (
+            f"{detection.label}"
+            f"#{detection.track_id} " if detection.track_id is not None else f"{detection.label} "
+        ) + (
+            f"{detection.confidence:.2f} "
+            f"({center[0]},{center[1]}) d=({offset[0]},{offset[1]})"
+        )
+        text_y = max(20, y - 8)
+        cv2.putText(frame, label, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
+        targets.append((detection.label, center, offset))
+    return targets
+
+
+def draw_roi(
+    frame: np.ndarray,
+    bbox: tuple[int, int, int, int] | None,
+    status: TrackingStatus,
+    tracker_id: str,
+) -> tuple[str, tuple[int, int], tuple[int, int]] | None:
+    if bbox is None:
+        return None
+    height, width = frame.shape[:2]
+    x, y, box_width, box_height = bbox
+    center = (x + box_width // 2, y + box_height // 2)
+    offset = relative_offset((width, height), center)
+    color = (0, 165, 255) if status != TrackingStatus.LOST else (0, 0, 255)
+    cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
+    _draw_crosshair(frame, center, color)
+    label = f"{tracker_id} {status.value} ({center[0]},{center[1]}) d=({offset[0]},{offset[1]})"
+    cv2.putText(frame, label, (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+    return tracker_id, center, offset
+
+
+def run_preview(
+    stream: MjpegStream,
+    pipeline: DetectionPipeline,
+    mode: Mode = Mode.BOTH,
+    snapshot_dir: Path = Path("snapshots"),
+) -> None:
+    """Run the preview and control panel with runtime-adjustable settings."""
+
+    window = "Peekaboo | r:select ROI x:clear q/ESC:quit"
+    state = ControlState(mode=mode, confidence=pipeline.cup_confidence)
+    controls = ControlPanel(state)
+    roi = RoiTracker()
+    last_report = 0.0
+    frame_count = 0
+    fps_started = time.monotonic()
+    fps = 0.0
+
+    try:
+        for packet in stream.iter_frames():
+            state = controls.read()
+            pipeline.set_confidence(state.confidence)
+            frame = packet.image.copy()
+            detections = pipeline.track(packet.image, state.mode)
+            roi_bbox, roi_status = roi.update(packet.image)
+
+            targets: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
+            if state.overlays:
+                targets.extend(draw_detections(frame, detections))
+                roi_target = draw_roi(frame, roi_bbox, roi_status, roi.tracker_id)
+                if roi_target is not None:
+                    targets.append(roi_target)
+            else:
+                height, width = frame.shape[:2]
+                for detection in detections:
+                    targets.append((detection.label, detection.center, relative_offset((width, height), detection.center)))
+                if roi_bbox is not None:
+                    x, y, box_width, box_height = roi_bbox
+                    center = (x + box_width // 2, y + box_height // 2)
+                    targets.append((roi.tracker_id, center, relative_offset((width, height), center)))
+
+            now = time.monotonic()
+            frame_count += 1
+            elapsed = now - fps_started
+            if elapsed >= 0.5:
+                fps = frame_count / elapsed
+            cv2.putText(
+                frame,
+                f"mode: {state.mode.value}  conf: {state.confidence:.2f}  FPS: {fps:.1f}",
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.imshow(window, frame)
+
+            if targets:
+                _, _, (dx, dy) = targets[0]
+                send_target_offset(dx, dy)
+            if now - last_report >= 0.5:
+                for label, center, offset in targets:
+                    print(
+                        f"target={label} center=({center[0]},{center[1]}) "
+                        f"relative_to_frame_center=({offset[0]},{offset[1]})",
+                        flush=True,
+                    )
+                last_report = now
+
+            if state.save_snapshot:
+                snapshot_dir.mkdir(parents=True, exist_ok=True)
+                filename = snapshot_dir / f"snapshot_{time.strftime('%Y%m%d_%H%M%S')}_{packet.sequence}.jpg"
+                if cv2.imwrite(str(filename), frame):
+                    print(f"snapshot_saved={filename}", flush=True)
+                controls.reset_snapshot_button()
+
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            if key == ord("r"):
+                roi.select(packet.image, window)
+            elif key == ord("x"):
+                roi.clear()
+    finally:
+        controls.close()
+        cv2.destroyAllWindows()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", nargs="?", default="http://192.168.10.93/stream")
+    parser.add_argument("--mode", choices=[mode.value for mode in Mode], default=Mode.BOTH.value)
+    parser.add_argument("--model", default="yolo11n.pt", help="Ultralytics Nano model path/name")
+    parser.add_argument("--confidence", type=float, default=0.50)
+    parser.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
+    args = parser.parse_args()
+
+    stream = MjpegStream(args.url)
+    configure_torch_callback(http_torch_callback(args.url), enabled=True)
+    pipeline = DetectionPipeline(cup_model=args.model, cup_confidence=args.confidence)
+    run_preview(stream, pipeline, Mode(args.mode), args.snapshot_dir)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

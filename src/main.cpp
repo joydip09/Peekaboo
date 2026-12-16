@@ -1,18 +1,204 @@
 #include <Arduino.h>
+#include <WiFi.h>
+#include "esp_camera.h"
 
-// put function declarations here:
-int myFunction(int, int);
+#include "secrets.h"
+#define HAS_WIFI_CONFIG 1
+
+namespace {
+constexpr uint16_t HTTP_PORT = 80;
+constexpr char STREAM_BOUNDARY[] = "frame";
+constexpr uint8_t TORCH_PIN = 4;
+constexpr uint8_t TORCH_CHANNEL = 1;
+WiFiServer server(HTTP_PORT);
+
+void setTorchLevel(int level) {
+  level = constrain(level, 0, 100);
+  ledcWrite(TORCH_CHANNEL, map(level, 0, 100, 0, 255));
+}
+
+void configureTorch() {
+  ledcSetup(TORCH_CHANNEL, 5000, 8);
+  ledcAttachPin(TORCH_PIN, TORCH_CHANNEL);
+  setTorchLevel(0);
+}
+
+void configureCamera() {
+  camera_config_t config{};
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = 5;
+  config.pin_d1 = 18;
+  config.pin_d2 = 19;
+  config.pin_d3 = 21;
+  config.pin_d4 = 36;
+  config.pin_d5 = 39;
+  config.pin_d6 = 34;
+  config.pin_d7 = 35;
+  config.pin_xclk = 0;
+  config.pin_pclk = 22;
+  config.pin_vsync = 25;
+  config.pin_href = 23;
+  config.pin_sccb_sda = 26;
+  config.pin_sccb_scl = 27;
+  config.pin_pwdn = 32;
+  config.pin_reset = -1;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size = FRAMESIZE_VGA;
+  config.jpeg_quality = 10;
+  config.fb_count = 2;
+  config.grab_mode = CAMERA_GRAB_LATEST;
+
+  if (psramFound()) {
+    config.fb_location = CAMERA_FB_IN_PSRAM;
+  } else {
+    config.fb_count = 1;
+    config.fb_location = CAMERA_FB_IN_DRAM;
+  }
+
+  const esp_err_t result = esp_camera_init(&config);
+  if (result != ESP_OK) {
+    Serial.printf("Camera initialization failed: 0x%08lx\n", (unsigned long)result);
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  sensor_t* sensor = esp_camera_sensor_get();
+  if (sensor != nullptr) {
+    Serial.printf("Camera sensor PID: 0x%04x (OV2640 expected)\n", sensor->id.PID);
+  }
+  Serial.printf("PSRAM: %u bytes total, %u bytes free\n",
+                ESP.getPsramSize(), ESP.getFreePsram());
+}
+
+void startAccessPoint() {
+  const String ssid = "ESP32-CAM-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid.c_str(), WIFI_AP_PASSWORD);
+  Serial.println("Wi-Fi mode: access point");
+  Serial.printf("AP SSID: %s\n", ssid.c_str());
+  Serial.printf("AP password: %s\n", WIFI_AP_PASSWORD);
+  Serial.printf("Assigned IP: %s\n", WiFi.softAPIP().toString().c_str());
+}
+
+void connectWiFi() {
+#if HAS_WIFI_CONFIG
+  if (strlen(WIFI_SSID) > 0 && strcmp(WIFI_SSID, "your-2.4GHz-network") != 0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
+    const uint32_t deadline = millis() + 20000;
+    while (WiFi.status() != WL_CONNECTED && millis() < deadline) {
+      delay(250);
+      Serial.print('.');
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println("Wi-Fi mode: station");
+      Serial.printf("Assigned IP: %s\n", WiFi.localIP().toString().c_str());
+      return;
+    }
+    Serial.println("Station connection timed out; starting access point.");
+  } else {
+    Serial.println("Wi-Fi credentials are still placeholders; starting access point.");
+  }
+#else
+  Serial.println("include/config.h not found; starting access point.");
+#endif
+  startAccessPoint();
+}
+
+void sendIndex(WiFiClient& client) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: text/html; charset=utf-8");
+  client.println("Connection: close");
+  client.println();
+  client.println("<!doctype html><html><body><h1>ESP32-CAM</h1>");
+  client.println("<img src=\"/stream\" alt=\"MJPEG stream\">");
+  client.println("</body></html>");
+}
+
+void sendTorchResponse(WiFiClient& client, int level) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-Type: application/json");
+  client.println("Connection: close");
+  client.println();
+  client.printf("{\"torch_level\":%d}\n", level);
+}
+
+void streamMjpeg(WiFiClient& client) {
+  client.println("HTTP/1.1 200 OK");
+  client.print("Content-Type: multipart/x-mixed-replace; boundary=");
+  client.println(STREAM_BOUNDARY);
+  client.println("Cache-Control: no-cache");
+  client.println("Connection: close");
+  client.println();
+
+  while (client.connected()) {
+    camera_fb_t* frame = esp_camera_fb_get();
+    if (frame == nullptr) {
+      Serial.println("Camera frame capture failed");
+      break;
+    }
+
+    client.printf("--%s\r\n", STREAM_BOUNDARY);
+    client.println("Content-Type: image/jpeg");
+    client.printf("Content-Length: %u\r\n\r\n", frame->len);
+    client.write(frame->buf, frame->len);
+    client.print("\r\n");
+    esp_camera_fb_return(frame);
+    delay(10);
+  }
+}
+
+void serveClient(WiFiClient& client) {
+  client.setTimeout(1000);
+  const String requestLine = client.readStringUntil('\n');
+  while (client.connected() && client.readStringUntil('\n') != "\r") {
+  }
+
+  if (requestLine.startsWith("GET /stream ")) {
+    streamMjpeg(client);
+  } else if (requestLine.startsWith("GET /torch?level=")) {
+    const int start = strlen("GET /torch?level=");
+    const int end = requestLine.indexOf(' ', start);
+    const int level = requestLine.substring(start, end > start ? end : requestLine.length()).toInt();
+    setTorchLevel(level);
+    sendTorchResponse(client, constrain(level, 0, 100));
+  } else if (requestLine.startsWith("GET / ")) {
+    sendIndex(client);
+  } else {
+    client.println("HTTP/1.1 404 Not Found");
+    client.println("Connection: close");
+    client.println();
+  }
+  client.stop();
+}
+}  // namespace
 
 void setup() {
-  // put your setup code here, to run once:
-  int result = myFunction(2, 3);
+  Serial.begin(115200);
+  delay(500);
+  Serial.println();
+  Serial.println("ESP32-CAM MJPEG streamer starting");
+  Serial.printf("Chip: %s, CPU: %u MHz, flash: %u bytes\n",
+                ESP.getChipModel(), ESP.getCpuFreqMHz(), ESP.getFlashChipSize());
+
+  configureCamera();
+  configureTorch();
+  connectWiFi();
+  server.begin();
+
+  const IPAddress address = WiFi.getMode() == WIFI_AP ? WiFi.softAPIP() : WiFi.localIP();
+  Serial.printf("Stream URL: http://%s/stream\n", address.toString().c_str());
+  Serial.printf("Web page:   http://%s/\n", address.toString().c_str());
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
-}
-
-// put function definitions here:
-int myFunction(int x, int y) {
-  return x + y;
+  WiFiClient client = server.accept();
+  if (client) {
+    serveClient(client);
+  }
 }

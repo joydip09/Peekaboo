@@ -1,0 +1,7 @@
+# Optional CUDA 13.2 profile for Linux/NVIDIA; install after requirements.txt.
+# The PyTorch wheel supplies CUDA/cuDNN runtime packages to this virtualenv.
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.15.0+cu132
+torchvision==0.29.2+cu132
+onnxruntime-gpu==1.32.0
+nvidia-curand==10.4.2.66

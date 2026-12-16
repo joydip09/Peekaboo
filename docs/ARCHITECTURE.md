@@ -72,11 +72,15 @@ platformio.ini                  PlatformIO board/environment definition
 config.yaml                     central PC runtime configuration
 
 python/peekaboo_stream.py       MJPEG parser, decoder, reconnects, frame buffer
-python/detection_pipeline.py    modes, detectors, face tracker, preview controls
+python/detection_pipeline.py    mode orchestration, preview controls, runtime
+python/detection_types.py       shared detection records and box geometry
+python/detectors.py             Haar/YuNet face and Ultralytics cup detection
+python/tracking.py              Kalman face tracks and interactive ROI tracker
 python/smoking_detector.py      smoking ROI, cue model, fallback, state machine
 python/config.py                typed YAML loading and safe defaults
 python/rendering.py             boxes, crosshairs, ROI and warning overlay
 python/evaluation.py            labelled box matching and metrics
+python/requirements-cuda.txt   optional CUDA 13.2 Python environment profile
 python/tests/                   unit tests for stream, detection, tracking, state
 models/                         local model files; ignored by Git
 snapshots/                      generated JPEGs; ignored by Git
@@ -184,6 +188,12 @@ decay, requires hits and a threshold to trigger, and clears after frame/time
 cooldowns. State is maintained per tracked face. A state transition is logged
 once as `smoking_flag_change ...`.
 
+When a configured detector interval skips a custom-model inference, its last
+boxes may remain visible but are not counted as new evidence. Time-based decay
+continues on every processed frame; hit and missed-frame counters advance only
+on fresh observations. If model inference fails, the model is disabled with a
+warning and the existing OpenCV fallback is used.
+
 ## Rendering and controls
 
 `rendering.py` has no detector ownership. It draws detections, target offsets,
@@ -230,9 +240,12 @@ A detector failure is not supposed to kill the stream reader or preview:
 
 - YuNet construction falls back to Haar.
 - Face inference failure produces no new face detections while tracking can
-  continue.
+  continue. A YuNet runtime error switches the active backend to Haar and emits
+  a warning.
 - Cup inference failure disables cup results for the running pipeline.
-- Smoking inference failure disables smoking cues for the running pipeline.
+- Custom smoking-model inference failure disables that model with a warning
+  and switches to the OpenCV fallback; a fallback failure disables cues for
+  the running pipeline with a warning.
 - Stream failures reconnect internally.
 
 Warnings should remain visible. Do not hide a model or hardware failure by

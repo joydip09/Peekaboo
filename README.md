@@ -30,8 +30,16 @@ Setup and configuration
        python3 -m venv python/.venv
        python/.venv/bin/pip install -r python/requirements.txt
 
-3. The PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
+3. The default PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
    Ultralytics YOLO Nano. The first cup run downloads `yolo11n.pt`.
+4. For the verified RTX 4050/CUDA 13.2 setup, install the optional CUDA
+   profile into this virtual environment:
+
+       python/.venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu
+       python/.venv/bin/pip install -r python/requirements-cuda.txt
+
+   This keeps `requirements.txt` CPU-only for other machines. Do not install
+   CUDA system-wide; the GPU wheels include the Python environment runtime.
 
 Flash the ESP32-CAM
 -------------------
@@ -167,28 +175,69 @@ updated detector, set an interval such as:
       smoking: 2
 
 Face tracking continues on skipped face-detection frames, and the smoking
-controller continues to accumulate/decay state. Use interval values greater
-than one only after checking small-cigarette and fast-motion behavior in the
-intended scene.
+controller continues to decay state on every processed frame. Cached smoking
+detections stay visible between model calls, but are not counted as new
+evidence; hit and missed-frame counts advance only when inference runs. This
+avoids multiplying one prediction into several smoking hits. Use interval
+values greater than one only after checking small-cigarette and fast-motion
+behavior in the intended scene.
 
-Rendering is isolated in `python/rendering.py`; YAML loading is isolated in
-`python/config.py`. The detector/tracker/smoking APIs remain in their existing
-modules, so the ESP32 firmware and existing preview controls are unchanged.
+`detection_pipeline.py` now orchestrates the PC runtime. Shared records and
+box geometry live in `python/detection_types.py`, face/object inference in
+`python/detectors.py`, face/ROI tracking in `python/tracking.py`, smoking
+evidence in `python/smoking_detector.py`, rendering in
+`python/rendering.py`, and YAML loading in `python/config.py`. The existing
+pipeline imports remain available for compatibility; the ESP32 firmware and
+preview controls are unchanged.
 
-Verified Phase 3 measurements on the live stream with YuNet, 30 processed
-frames, CPU PyTorch:
+### Controlled CPU benchmark
 
-- interval 1: 28.05 pipeline FPS, 1.069 s total
-- interval 3: 125.63 pipeline FPS, 0.239 s total
+Before/after measurements used the same 640x480 snapshot repeated for 30
+frames, a fixed face box, 5 warm-up frames, the CPU ONNX Runtime backend, and
+`models/best.onnx`. They measure pipeline throughput, not camera/network
+latency or detection accuracy. CPU utilization is process CPU time as a
+percentage of one logical core; peak RSS is resident memory.
 
-The interval-3 result is a detector-load experiment, not an accuracy result;
-the tracker is carrying predictions between detector calls. A direct
-`models/best.onnx` ONNX Runtime benchmark measured 27.26 ms/inference on CPU.
-The RTX 4050 is present, but the installed PyTorch is `2.15.0+cpu`. The
-optional `onnxruntime-gpu` package exposed CUDA but could not initialize it
-because `libcublasLt.so.13`/CUDA 13 runtime libraries were absent, so no valid
-CUDA timing or GPU-vs-CPU accuracy comparison is claimed. The model remained on
-CPU during that test.
+| Smoking interval | Before: mean / p95 latency, FPS | After: mean / p95 latency, FPS | CPU utilization (before / after) | Peak RSS (before / after) |
+|---|---:|---:|---:|---:|
+| 1 | 35.27 / 41.43 ms, 28.36 FPS | 37.11 / 45.62 ms, 26.95 FPS | 829% / 833% | 443.6 / 442.7 MiB |
+| 3 | 12.31 / 39.30 ms, 81.22 FPS | 12.09 / 38.81 ms, 82.71 FPS | 831% / 832% | 449.0 / 448.8 MiB |
+
+These short runs show no material CPU speedup from the module split or result
+handling changes; the small differences are within run-to-run variation.
+Interval 3 runs the model on one in every three processed frames, improving
+throughput while making cue updates less frequent. This is a throughput
+trade-off, not evidence of unchanged detection accuracy. A separate direct
+ONNX CPU measurement after the changes was 33.49 ms mean / 36.89 ms p95 on a
+384x288 crop; it is not directly comparable to the prior 27.26 ms measurement
+because the benchmark setup differed.
+
+### CUDA installation and benchmark
+
+The optional `python/requirements-cuda.txt` profile was installed in
+`python/.venv` and verified on Python 3.12.3, NVIDIA driver 595.112.07
+(CUDA 13.2), and an RTX 4050 Laptop GPU. It installs PyTorch
+`2.15.0+cu132`, ONNX Runtime GPU `1.32.0`, and the matching CUDA/cuDNN
+user-space libraries. The CPU-only `requirements.txt` remains unchanged.
+
+Five warm-ups and 30 timed inferences used the same local snapshot. CPU load is
+process CPU time as a percentage of one logical core. GPU utilization and
+memory are sampled through NVML; short inference bursts make utilization
+samples coarse. Results are inference-throughput tests, not accuracy tests.
+
+| Backend/workload | CPU: mean / p95, FPS, CPU load | CUDA: mean / p95, FPS, CPU load | CUDA GPU utilization / peak memory |
+|---|---:|---:|---:|
+| ONNX `best.onnx`, preprocessed 640x640 tensor | 26.44 / 27.60 ms, 37.81 FPS, 799% | 4.16 / 4.59 ms, 240.44 FPS, 102% | 12.2% mean (19% max) / 622.5 MiB |
+| PyTorch `yolo11n.pt`, 640x480 `predict()` | 41.32 / 42.72 ms, 24.20 FPS, 799% | 4.92 / 5.47 ms, 203.20 FPS, 100% | 0.7% mean (2% max) / 588.5 MiB |
+
+These are not accuracy comparisons, and the two workload rows are not directly
+comparable because the ONNX row times the preprocessed model input while the
+PyTorch row includes the Ultralytics prediction path. Both GPU sessions were
+confirmed active: PyTorch reported CUDA 13.2 and ONNX Runtime selected
+`CUDAExecutionProvider`; an ONNX inference completed successfully. No
+labelled-data accuracy or live-camera latency claim is made. The application's
+default cup detector also resolved to `cuda:0`, and the smoking ONNX path
+reported `CUDAExecutionProvider`.
 
 For labelled evaluation, `python/evaluation.py` provides frame-aligned
 precision, recall, true/false-positive counts, false negatives, and false

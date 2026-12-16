@@ -102,16 +102,34 @@ Measure at least:
 - GPU utilization and GPU memory when CUDA is actually active.
 
 A valid GPU measurement must confirm the active execution provider. A command
-that requests CUDA but falls back to CPU is not a CUDA benchmark.
+that requests CUDA but falls back to CPU is not a CUDA benchmark. The optional
+CUDA profile in `python/requirements-cuda.txt` pairs PyTorch CUDA 13.2 with
+ONNX Runtime GPU 1.32.0; it was verified on the RTX 4050 with successful
+PyTorch CUDA operations and ONNX Runtime inference through
+`CUDAExecutionProvider`.
 
-The Phase 3 environment has an RTX 4050, but the installed PyTorch is CPU-only.
-Optional ONNX Runtime GPU exposed CUDA providers but failed to initialize due to
-missing CUDA 13/cuDNN 9 runtime libraries. The resulting fallback run must be
-reported as CPU, not GPU.
+The current 30-run tests measured 4.16 ms mean ONNX model execution on CUDA
+versus 26.44 ms on CPU, and 4.92 ms mean PyTorch YOLO11n `predict()` on CUDA
+versus 41.32 ms on CPU. Inputs and timed code paths differ between the ONNX and
+PyTorch tests; compare CPU and CUDA only within each row. GPU utilization is
+sampled and may under-report short bursts. These measurements do not establish
+accuracy or live-stream performance.
 
 When comparing detector intervals, compare the same camera scene and report
 both detector frequency and tracker output. A higher processed FPS caused by
 skipping inference is a throughput result, not an accuracy improvement.
+
+The current controlled CPU comparison repeats one 640x480 snapshot with a
+fixed face box (5 warm-up and 30 measured frames) and reports mean/p95 pipeline
+latency, FPS, process CPU time, and peak RSS. It excludes stream acquisition,
+rendering, and ground-truth accuracy. Cached smoking detections are rendered
+between intervals but count as evidence only on fresh inference frames.
+
+For CUDA, verify the session's active execution provider instead of relying on
+the provider list: ONNX Runtime may fall back to CPU when CUDA libraries fail
+to load. On the current RTX 4050 environment, CUDA initialization fails due to
+missing CUDA 13/cuDNN 9 libraries, so GPU utilization and memory are not
+reported as benchmark results.
 
 ## Evidence and interpretation
 

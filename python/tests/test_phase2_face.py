@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from python.detection_pipeline import Detection, FaceDetector, FaceTrackManager
@@ -29,6 +30,20 @@ class Phase2FaceTests(unittest.TestCase):
         detector = FaceDetector(backend="yunet", yunet_model="models/face_detection_yunet_2023mar.onnx")
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
         self.assertEqual(detector.detect(frame), [])
+
+    def test_yunet_runtime_failure_switches_to_haar(self):
+        detector = FaceDetector(backend="yunet", yunet_model="models/face_detection_yunet_2023mar.onnx")
+
+        class FailingYuNet:
+            def setInputSize(self, _size):
+                raise cv2.error("inference failed")
+
+        detector.yunet = FailingYuNet()
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        with self.assertWarns(RuntimeWarning):
+            self.assertEqual(detector.detect(frame), [])
+        self.assertEqual(detector.backend, "haar")
+        self.assertIsNone(detector.yunet)
 
 
 if __name__ == "__main__":

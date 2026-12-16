@@ -33,7 +33,7 @@ still require dedicated data, soak, or hardware testing remain unchecked.
 - [x] Optimize face and object detection frequency with configurable intervals.
 - [x] Avoid running expensive detection algorithms on every frame when a configured interval permits it.
 - [x] Keep tracking active between detection updates.
-- [ ] Benchmark CPU versus CUDA inference on RTX 4050.
+- [x] Benchmark CPU versus CUDA inference on RTX 4050.
 - [ ] Optimize YOLO inference settings and input resolution.
 
 ### ESP32-CAM Firmware
@@ -104,20 +104,21 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 
 ### Pipeline Optimization
 
-- [x] Refactor `detection_pipeline.py` into smaller logical modules where justified (`config.py`, `rendering.py`).
+- [x] Refactor `detection_pipeline.py` into `detection_types.py`, `detectors.py`, `tracking.py`, `smoking_detector.py`, `rendering.py`, and `config.py`.
 - [x] Keep detection, tracking, smoking logic, and rendering separated at module boundaries.
 - [x] Preserve decoded BGR frames through the pipeline without new conversion/copy steps.
 - [x] Keep ROI extraction clipped to face context regions.
 - [x] Avoid repeating detector inference on skipped interval frames.
+- [x] Do not count cached smoking detections as fresh evidence on skipped frames.
 - [x] Introduce configurable detection intervals.
 - [x] Preserve safe detector fallback behavior without stopping the pipeline.
 
 ### Hardware Acceleration
 
-- [x] Benchmark the current CPU pipeline.
-- [ ] Benchmark YOLO on CUDA (blocked: installed PyTorch is CPU-only).
+- [x] Benchmark the current CPU pipeline before and after the Phase 3 changes.
+- [x] Benchmark YOLO on CUDA (RTX 4050; CUDA 13.2 PyTorch and ONNX Runtime GPU verified).
 - [ ] Optimize GPU memory usage (requires a working CUDA inference backend).
-- [x] Evaluate ONNX Runtime with CUDA; provider initialization was blocked by missing CUDA 13/cuDNN 9 runtime libraries.
+- [x] Evaluate ONNX Runtime with CUDA; CUDAExecutionProvider inference verified on the RTX 4050.
 - [ ] Compare inference performance across model sizes.
 - [ ] Select the best configuration for the RTX 4050.
 

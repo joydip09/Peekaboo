@@ -39,7 +39,16 @@ python3 -m venv python/.venv
 python/.venv/bin/pip install -r python/requirements.txt
 ```
 
-The normal requirements intentionally use CPU-only PyTorch. `opencv-contrib`
+The normal requirements intentionally use CPU-only PyTorch. On Linux/NVIDIA,
+the optional CUDA 13.2 profile targets the verified RTX 4050 setup:
+
+```text
+python/.venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu
+python/.venv/bin/pip install -r python/requirements-cuda.txt
+```
+
+This replaces the CPU-only torch and ONNX Runtime packages only inside
+`python/.venv`; it does not install system-wide CUDA libraries. `opencv-contrib`
 is required because the custom ROI tracker uses CSRT. Ultralytics downloads
 `yolo11n.pt` on its first cup-model use if the model is not already present.
 

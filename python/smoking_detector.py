@@ -24,9 +24,9 @@ import numpy as np
 LOGGER = logging.getLogger(__name__)
 
 try:
-    from .detection_pipeline import Detection
+    from .detection_types import Detection
 except ImportError:  # Allow direct module execution from the python directory.
-    from detection_pipeline import Detection
+    from detection_types import Detection
 
 
 @dataclass(frozen=True)
@@ -67,6 +67,7 @@ class SmokingState:
     motion_score: float = 0.0
     behavior_score: float = 0.0
     last_evidence_at: float | None = None
+    last_update_at: float | None = None
 
 
 class SmokingStateController:
@@ -100,6 +101,7 @@ class SmokingStateController:
         object_score: float = 0.0,
         motion_score: float = 0.0,
         behavior_score: float = 0.0,
+        evidence_observed: bool = True,
         now: float | None = None,
     ) -> SmokingState:
         now = time.monotonic() if now is None else float(now)
@@ -116,12 +118,24 @@ class SmokingStateController:
             0.65 * object_score + 0.20 * motion_score + 0.15 * behavior_score
         )
         has_evidence = weighted_score > 0.0
-        if previous.last_evidence_at is None:
-            accumulated = 0.0
-        else:
-            elapsed = max(0.0, now - previous.last_evidence_at)
-            accumulated = previous.accumulated_score * math.exp(-elapsed / self.decay_seconds)
-        if has_evidence:
+        decay_origin = previous.last_update_at or previous.last_evidence_at
+        elapsed = 0.0 if decay_origin is None else max(0.0, now - decay_origin)
+        accumulated = previous.accumulated_score * math.exp(-elapsed / self.decay_seconds)
+        if not evidence_observed:
+            time_expired = (
+                previous.last_evidence_at is not None
+                and now - previous.last_evidence_at >= self.clear_after_seconds
+            )
+            flag = previous.smoking_flag and not time_expired
+            hits = previous.hits
+            missed = previous.missed_frames
+            score = 0.0
+            object_score = motion_score = behavior_score = 0.0
+            last_evidence_at = previous.last_evidence_at
+            if time_expired:
+                hits = 0
+                accumulated = 0.0
+        elif has_evidence:
             accumulated += weighted_score
             hits = previous.hits + 1
             missed = 0
@@ -147,7 +161,7 @@ class SmokingStateController:
 
         current = SmokingState(
             face_id, flag, hits, missed, score, accumulated,
-            object_score, motion_score, behavior_score, last_evidence_at,
+            object_score, motion_score, behavior_score, last_evidence_at, now,
         )
         self._states[face_id] = current
         if current.smoking_flag != previous.smoking_flag:
@@ -271,6 +285,8 @@ class SmokingDetector:
         )
         self.model = None
         self.class_names: dict[int, str] = {}
+        self._motion_kernel = np.ones((3, 3), np.uint8)
+        self._model_failure_reported = False
         if self.model_path is None:
             warnings.warn(
                 "No smoking model weights configured; using the OpenCV motion/plume fallback.",
@@ -336,19 +352,24 @@ class SmokingDetector:
             return []
         x, y, width, height = context_region(frame.shape[:2], track.bbox)
         crop = frame[y : y + height, x : x + width]
-        results = self.model.predict(source=crop, conf=self.confidence, verbose=False)
+        try:
+            results = self.model.predict(source=crop, conf=self.confidence, verbose=False)
+        except Exception as error:
+            if not self._model_failure_reported:
+                LOGGER.warning(
+                    "Smoking model inference failed; disabling it and using OpenCV fallback: %s",
+                    error,
+                )
+                self._model_failure_reported = True
+            self.model = None
+            return self._fallback_detections(frame, track)
         output: list[SmokingDetection] = []
         for result in results:
             if result.boxes is None:
                 continue
             names = result.names
-            for index, (box, score, cls) in enumerate(
-                zip(
-                    result.boxes.xyxy.cpu().numpy(),
-                    result.boxes.conf.cpu().numpy(),
-                    result.boxes.cls.cpu().numpy(),
-                )
-            ):
+            for index, row in enumerate(result.boxes.data.cpu().numpy()):
+                box, score, cls = row[:4], row[4], row[5]
                 label = str(names[int(cls)]).lower().replace(" ", "_")
                 if label == "cigar":
                     label = "cigarette"
@@ -380,7 +401,7 @@ class SmokingDetector:
             return []
         diff = cv2.absdiff(gray, previous)
         _, changed = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
-        changed = cv2.morphologyEx(changed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        changed = cv2.morphologyEx(changed, cv2.MORPH_OPEN, self._motion_kernel)
         motion_ratio = float(np.count_nonzero(changed)) / changed.size
         if motion_ratio < self.motion_threshold:
             return []
@@ -417,35 +438,40 @@ class SmokingDetector:
         run_inference: bool = True,
     ) -> SmokingFrameResult:
         tracks = self.faces.update(faces)
+        custom_model_active = self.using_custom_model
+        evidence_observed = not (custom_model_active and not run_inference)
         detections: list[SmokingDetection] = []
         active_ids = set()
         for track in tracks:
             active_ids.add(track.track_id)
-            if self.using_custom_model and not run_inference:
+            if custom_model_active and not run_inference:
                 detections.extend(
                     item for item in (self.last_detections or ())
                     if item.face_id == track.track_id
                 )
-            elif self.using_custom_model:
+            elif custom_model_active:
                 detections.extend(self._custom_detections(frame, track))
             else:
                 detections.extend(self._fallback_detections(frame, track))
-        if self.using_custom_model and run_inference:
+        if custom_model_active and run_inference and self.using_custom_model:
             self.last_detections = tuple(detections)
         object_by_face: dict[int, float] = {}
         motion_by_face: dict[int, float] = {}
-        for detection in detections:
+        for detection in detections if evidence_observed else ():
             destination = object_by_face if detection.evidence_type == "object" else motion_by_face
             destination[detection.face_id] = max(destination.get(detection.face_id, 0.0), detection.score)
         behavior_by_face: dict[int, float] = {}
         for track in tracks:
-            if motion_by_face.get(track.track_id, 0.0) > 0.0:
-                self._motion_streak[track.track_id] = self._motion_streak.get(track.track_id, 0) + 1
+            if evidence_observed:
+                if motion_by_face.get(track.track_id, 0.0) > 0.0:
+                    self._motion_streak[track.track_id] = self._motion_streak.get(track.track_id, 0) + 1
+                else:
+                    self._motion_streak[track.track_id] = 0
+                behavior_by_face[track.track_id] = self._behavior_score(
+                    frame.shape[:2], track, detections
+                )
             else:
-                self._motion_streak[track.track_id] = 0
-            behavior_by_face[track.track_id] = self._behavior_score(
-                frame.shape[:2], track, detections
-            )
+                behavior_by_face[track.track_id] = 0.0
         states = tuple(
             self.state.update(
                 track.track_id,
@@ -456,6 +482,7 @@ class SmokingDetector:
                     if self._motion_streak.get(track.track_id, 0) >= 2
                     else 0.0
                 ),
+                evidence_observed=evidence_observed,
             )
             for track in tracks
         )

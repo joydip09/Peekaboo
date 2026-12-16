@@ -1,5 +1,4 @@
-Peekaboo ESP32-CAM smoking-detection system
-============================================
+# Peekaboo ESP32-CAM smoking-detection system
 
 Peekaboo is a local, real-time smoking-detection system. The AI Thinker
 ESP32-CAM captures OV2640 JPEG frames and transports them over HTTP; the PC
@@ -11,57 +10,141 @@ inference device.
 > `cup`/`both` modes have been discontinued. Retained historical details below
 > are marked and are not current setup or runtime instructions.
 
-This README is the setup and operator guide. For the complete technical
-context, read these documents in order:
+## Index
 
-1. `docs/ARCHITECTURE.md` — boundaries, data flow, modules, failure handling.
-2. `docs/OPERATIONS.md` — installation, flashing, running, controls, and tuning.
-3. `docs/VALIDATION.md` — physical tests, labels, metrics, and benchmark rules.
-4. `TODO.md` — roadmap status and work that remains unverified.
+- [Quick setup](#quick-setup)
+- [Optional Python profiles](#optional-python-profiles)
+- [Hardware](#hardware)
+- [Flash the ESP32-CAM](#flash-the-esp32-cam)
+- [Run the PC pipeline](#run-the-pc-pipeline)
+- [Face backends](#phase-2-face-backends)
+- [Smoking mode](#smoking-mode)
+- [Pipeline configuration](#phase-3-pipeline-configuration-and-performance)
+- [Browser control panel](#local-graphical-control-panel)
+- [CPU benchmark](#controlled-cpu-benchmark)
+- [CUDA installation and benchmark](#cuda-installation-and-benchmark)
+- [Direct command-line controls](#direct-command-line-controls)
+- [Threshold tuning](#threshold-tuning)
+- [Performance audit](#performance-audit)
+- [Recommended camera settings](#recommended-ov2640-settings)
+- [Troubleshooting](#common-fixes)
+- [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) ·
+  [Validation](docs/VALIDATION.md) · [TODO](TODO.md)
 
-Hardware
---------
+## Hardware
+
 - Board: AI Thinker ESP32-CAM, verified OV2640, approximately 4 MB PSRAM
 - PlatformIO environment: `[env:esp32cam]`
 - USB-UART: FTDI FT232R on `/dev/ttyUSB0` in the verified setup
 - Framework: Arduino
 
-Setup and configuration
------------------------
-1. Edit local Wi-Fi credentials in `include/secrets.h`. This file is gitignored.
-2. Create/install the PC environment:
+## Quick setup
 
-       python3 -m venv python/.venv
-       python/.venv/bin/pip install -r python/requirements.txt
+Follow these steps for a clean Linux/macOS setup. The detector dependencies
+stay isolated in the project virtual environment `python/.venv`; do not install
+them into system Python. The model weights and Wi-Fi header are local files and
+are intentionally excluded from Git.
 
-3. The default PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
-   Ultralytics for optional custom smoking models.
+1.  Clone the project and enter its directory:
 
-   > **Discontinued setup note:** Earlier releases used Ultralytics YOLO Nano
-   > for cup detection and downloaded `yolo11n.pt`. The cup detector and its
-   > model are no longer part of the current runtime.
-4. For the verified RTX 4050/CUDA 13.2 setup, install the optional CUDA
-   profile into this virtual environment:
+        git clone https://github.com/joydip09/Peekaboo.git
+        cd Peekaboo
 
-       python/.venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu
-       python/.venv/bin/pip install -r python/requirements-cuda.txt
+    If you already have a checkout, just `cd` to its root. Create the local
+    asset directories (safe to repeat):
 
-   This keeps `requirements.txt` CPU-only for other machines. Do not install
-   CUDA system-wide; the GPU wheels include the Python environment runtime.
-5. To run Python tests and lint locally, install the lightweight development
-   tools and use the same commands as CI:
+        mkdir -p include models
 
-       python/.venv/bin/pip install -r python/requirements-test.txt
-       PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-           python/.venv/bin/python -m pytest -q python/tests
-       python/.venv/bin/ruff check python
+2.  Create your local firmware credentials header:
 
-   Compile firmware with `pio run -e esp32cam`. Run a synthetic CPU pipeline
-   stress pass with
-   `python/.venv/bin/python python/stress_test.py --frames 20000`.
+        nano include/secrets.h
 
-Flash the ESP32-CAM
--------------------
+    Add this template, replacing every placeholder with your own credentials:
+
+        #pragma once
+        #define WIFI_SSID "your-2.4GHz-network"
+        #define WIFI_PASSWORD "replace-with-your-wifi-password"
+        #define WIFI_AP_PASSWORD "replace-with-an-8-character-or-longer-password"
+
+    `WIFI_SSID` and `WIFI_PASSWORD` are for the 2.4 GHz Wi-Fi network. The
+    firmware uses `WIFI_AP_PASSWORD` if it cannot join that network. Keep the
+    real values only in this ignored file; never paste credentials into Git,
+    issues, or documentation.
+
+3.  Create and populate the isolated Python environment:
+
+        python3 --version
+        python3 -m venv python/.venv
+        python/.venv/bin/python -m pip install --upgrade pip
+        python/.venv/bin/python -m pip install -r python/requirements.txt
+
+    Python 3.12 is the verified version. These are the standard CPU packages;
+    the optional NVIDIA/CUDA profile is described in
+    [CUDA installation and benchmark](#cuda-installation-and-benchmark).
+
+4.  Download the models into the `models/` directory. The configured YuNet face
+    backend and smoking model expect these exact filenames:
+
+        curl --fail --location \
+          --output models/face_detection_yunet_2023mar.onnx \
+          "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx?download=true"
+        curl --fail --location \
+          --output models/best.onnx \
+          "https://raw.githubusercontent.com/alihassanml/Smoking-detection-yolo11/main/best.onnx"
+
+    These are third-party model files, not project source. Check their licenses
+    and validate the smoking model for your camera and environment. The
+    `models/` directory is gitignored. If you use different filenames, update
+    `models.yunet_model` or `models.smoking_model` in `config.yaml`; use
+    `face_backend: haar` if you do not want YuNet.
+
+5.  Install PlatformIO Core or the VS Code PlatformIO extension if you need to
+    build and flash the camera. From the project root:
+
+        pio run -e esp32cam
+        pio run -e esp32cam -t upload
+        pio device monitor -p /dev/ttyUSB0 -b 115200
+
+    The serial output gives the camera IP and stream URL. If your serial port
+    differs, update `upload_port` in `platformio.ini`.
+
+6.  Launch the browser control panel using the isolated interpreter:
+
+        python/.venv/bin/python python/control_panel.py
+
+    In the page, enter `http://<camera-ip>/stream`, save the configuration, and
+    choose **Save and start**. The first run may take a little time while the
+    model initializes. For a face-only test, select `face`; smoking mode uses
+    the configured smoking model.
+
+> **Discontinued setup note:** Earlier releases downloaded `yolo11n.pt` for
+> cup detection. The cup detector and its model are no longer part of the
+> current runtime.
+
+## Optional Python profiles
+
+Keep these optional packages in `python/.venv` too.
+
+For development tests and linting:
+
+    python/.venv/bin/python -m pip install -r python/requirements-test.txt
+    env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+      python/.venv/bin/python -m pytest -q python/tests
+    python/.venv/bin/ruff check python
+
+Run a synthetic CPU stress pass with:
+
+    python/.venv/bin/python python/stress_test.py --frames 20000
+
+For the verified Linux RTX 4050/CUDA 13.2 profile, install these after the
+standard CPU packages. This replaces the CPU inference wheels only inside the
+virtual environment; do not install CUDA packages system-wide:
+
+    python/.venv/bin/python -m pip uninstall -y onnxruntime onnxruntime-gpu
+    python/.venv/bin/python -m pip install -r python/requirements-cuda.txt
+
+## Flash the ESP32-CAM
+
 From the project directory:
 
     pio run -e esp32cam
@@ -74,8 +157,7 @@ The port is fixed in `platformio.ini` as `/dev/ttyUSB0`. Monitor at 115200:
 The serial log prints the assigned IP and stream URL. GPIO0 did not need to be
 held manually with the verified FT232R adapter.
 
-Run the PC pipeline
--------------------
+## Run the PC pipeline
 
     python/.venv/bin/python python/detection_pipeline.py \
         http://<assigned-ip>/stream
@@ -93,8 +175,8 @@ pen/ROI tracking, and smoking cues run on the PC.
 > **Discontinued historical note:** Earlier versions also ran cup tracking on
 > the PC. Cup detection/tracking has since been removed.
 
-Phase 2 face backends
----------------------
+## Phase 2 face backends
+
 Haar remains the default for compatibility. YuNet is available through the
 OpenCV Zoo model at:
 
@@ -117,8 +199,8 @@ These are speed/count observations from one unlabeled scene, not an accuracy
 claim. Profile/frontal recall, false positives, and ID-switch rates still need
 labelled footage.
 
-Smoking mode
-------------
+## Smoking mode
+
 Select `smoking` in the mode control or run:
 
     python/.venv/bin/python python/detection_pipeline.py \
@@ -163,8 +245,8 @@ remains available.
 > cup and custom pen/ROI modes remained unchanged. Cup detection and its mode
 > were subsequently discontinued; the custom pen/ROI workflow remains.
 
-Smoking state debounce
-----------------------
+## Smoking state debounce
+
 Smoking evidence is aggregated independently for each tracked face. The
 stateful controller requires 5 evidence frames before raising `smoking_flag`.
 It holds the flag through brief gaps and clears it after 20 consecutive
@@ -182,8 +264,8 @@ The current `models/best.onnx` reports one class, `Smooking`; it can provide a
 smoking cue, but cannot by itself prove that cigarette and smoke are separate
 classes.
 
-Phase 3 pipeline configuration and performance
------------------------------------------------
+## Phase 3 pipeline configuration and performance
+
 The PC pipeline now loads `config.yaml` from the project directory. It contains
 the stream URL, model paths, confidence values, stream timeouts, and detector
 intervals, and snapshot directory. Command-line options override the
@@ -229,12 +311,9 @@ It opens `http://127.0.0.1:8765/`, where you can edit and validate camera,
 model, confidence, interval, timeout, and snapshot settings, then start or stop
 the existing pipeline. Live mode/confidence, overlays, smoking controls,
 snapshot capture, and camera torch can also be changed there. The annotated
-preview, ROI selection, and target cycling are integrated into the same page;
-the browser-launched pipeline does not open OpenCV windows. The page also shows
-recent pipeline output, snapshots, and smoking-event history. It binds only to
-localhost; ESP32 firmware setup and flashing remain separate.
-Use **Apply live controls** to send the current selections to the running
-pipeline.
+preview and ROI/target tools remain in the existing OpenCV windows. The page
+shows recent pipeline output, snapshots, and smoking-event history. It binds
+only to localhost; ESP32 firmware setup and flashing remain separate.
 
 `detection_pipeline.py` now orchestrates the PC runtime. Shared records and
 box geometry live in `python/detection_types.py`, face/object inference in
@@ -242,7 +321,7 @@ box geometry live in `python/detection_types.py`, face/object inference in
 evidence in `python/smoking_detector.py`, rendering in
 `python/rendering.py`, and YAML loading in `python/config.py`. The existing
 pipeline imports remain available for compatibility; the ESP32 firmware and
-native OpenCV preview remain available for direct command-line pipeline runs.
+OpenCV preview remain available alongside the local launcher.
 
 ### Controlled CPU benchmark
 
@@ -253,9 +332,9 @@ latency or detection accuracy. CPU utilization is process CPU time as a
 percentage of one logical core; peak RSS is resident memory.
 
 | Smoking interval | Before: mean / p95 latency, FPS | After: mean / p95 latency, FPS | CPU utilization (before / after) | Peak RSS (before / after) |
-|---|---:|---:|---:|---:|
-| 1 | 35.27 / 41.43 ms, 28.36 FPS | 37.11 / 45.62 ms, 26.95 FPS | 829% / 833% | 443.6 / 442.7 MiB |
-| 3 | 12.31 / 39.30 ms, 81.22 FPS | 12.09 / 38.81 ms, 82.71 FPS | 831% / 832% | 449.0 / 448.8 MiB |
+| ---------------- | ------------------------------: | -----------------------------: | -------------------------------: | ------------------------: |
+| 1                |     35.27 / 41.43 ms, 28.36 FPS |    37.11 / 45.62 ms, 26.95 FPS |                      829% / 833% |         443.6 / 442.7 MiB |
+| 3                |     12.31 / 39.30 ms, 81.22 FPS |    12.09 / 38.81 ms, 82.71 FPS |                      831% / 832% |         449.0 / 448.8 MiB |
 
 These short runs show no material CPU speedup from the module split or result
 handling changes; the small differences are within run-to-run variation.
@@ -279,10 +358,10 @@ process CPU time as a percentage of one logical core. GPU utilization and
 memory are sampled through NVML; short inference bursts make utilization
 samples coarse. Results are inference-throughput tests, not accuracy tests.
 
-| Backend/workload | CPU: mean / p95, FPS, CPU load | CUDA: mean / p95, FPS, CPU load | CUDA GPU utilization / peak memory |
-|---|---:|---:|---:|
-| ONNX `best.onnx`, preprocessed 640x640 tensor | 26.44 / 27.60 ms, 37.81 FPS, 799% | 4.16 / 4.59 ms, 240.44 FPS, 102% | 12.2% mean (19% max) / 622.5 MiB |
-| **Discontinued cup workload:** PyTorch `yolo11n.pt`, 640x480 `predict()` | 41.32 / 42.72 ms, 24.20 FPS, 799% | 4.92 / 5.47 ms, 203.20 FPS, 100% | 0.7% mean (2% max) / 588.5 MiB |
+| Backend/workload                                                         |    CPU: mean / p95, FPS, CPU load |  CUDA: mean / p95, FPS, CPU load | CUDA GPU utilization / peak memory |
+| ------------------------------------------------------------------------ | --------------------------------: | -------------------------------: | ---------------------------------: |
+| ONNX `best.onnx`, preprocessed 640x640 tensor                            | 26.44 / 27.60 ms, 37.81 FPS, 799% | 4.16 / 4.59 ms, 240.44 FPS, 102% |   12.2% mean (19% max) / 622.5 MiB |
+| **Discontinued cup workload:** PyTorch `yolo11n.pt`, 640x480 `predict()` | 41.32 / 42.72 ms, 24.20 FPS, 799% | 4.92 / 5.47 ms, 203.20 FPS, 100% |     0.7% mean (2% max) / 588.5 MiB |
 
 These are not accuracy comparisons, and the two workload rows are not directly
 comparable because the ONNX row times the preprocessed model input while the
@@ -302,10 +381,10 @@ per backend through the same Ultralytics `predict()` path. The ONNX session
 reported `CPUExecutionProvider` for CPU and
 `CUDAExecutionProvider` (with CPU fallback available) for CUDA.
 
-| Backend | Mean / p95 latency | Throughput | Process CPU load | GPU utilization |
-|---|---:|---:|---:|---:|
-| CPU | 36.95 / 50.10 ms | 27.06 FPS | 826.1% | 0% sampled |
-| CUDA | 4.19 / 4.90 ms | 238.37 FPS | 102.5% | 55.1% mean, 63% max |
+| Backend | Mean / p95 latency | Throughput | Process CPU load |     GPU utilization |
+| ------- | -----------------: | ---------: | ---------------: | ------------------: |
+| CPU     |   36.95 / 50.10 ms |  27.06 FPS |           826.1% |          0% sampled |
+| CUDA    |     4.19 / 4.90 ms | 238.37 FPS |           102.5% | 55.1% mean, 63% max |
 
 CPU load is process CPU time as a percentage of one logical core. NVML sampled
 device-wide memory at 100 ms: the CUDA run peaked at 640.5 MiB from a 382.6 MiB
@@ -325,8 +404,8 @@ precision, recall, true/false-positive counts, false negatives, and false
 positives per frame. It requires annotated boxes; no accuracy is inferred from
 unlabeled live video.
 
-Reference implementations and model sources
---------------------------------------------
+## Reference implementations and model sources
+
 The integration follows the reference pattern of loading a custom Ultralytics
 model and applying it to live OpenCV frames. The reference project expects a
 local `best.onnx` file; model sources include YOLOv11 cigarette weights in
@@ -336,11 +415,9 @@ PyTorch and ONNX formats. See:
 - https://huggingface.co/Enos-123/smoking-detection
 - https://www.camthink.ai/developer-center/models/smoking-detection-yolov11/
 
-Direct command-line controls
-----------------------------
-When `detection_pipeline.py` is launched directly, its native preview uses
-separate `Detection controls` and `Camera controls` windows. The browser
-launcher instead keeps the preview and ROI/target controls in its page.
+## Controls
+
+The preview uses separate `Detection controls` and `Camera controls` windows.
 Detection settings include:
 
 - Mode: face or smoking
@@ -391,8 +468,8 @@ face ID, evidence-channel scores, cue labels/confidences/boxes, and the snapshot
 path when one was saved. Press `h` in the preview to review the last five
 events, including events loaded from an earlier run.
 
-Threshold tuning
-----------------
+## Threshold tuning
+
 The conservative defaults are:
 
 - Model confidence: `0.55`
@@ -407,8 +484,8 @@ at least 5 hits and 20 cooldown frames for ordinary hand/object movement unless
 you have validated a custom model on your camera view. The control-panel
 trackbars change confidence, hits, and cooldown while the stream is running.
 
-Performance audit
------------------
+## Performance audit
+
 Measured against the live board at 640x480, current firmware settings
 `FRAMESIZE_VGA`, `jpeg_quality=10`, two PSRAM frame buffers, and
 `CAMERA_GRAB_LATEST`:
@@ -446,8 +523,8 @@ reconnects, received bytes, and intentionally dropped frames. The preview and
 control-panel pipeline display/report capture FPS, processing FPS, frame age,
 processing time, and drop/reconnect counters.
 
-Recommended OV2640 settings
----------------------------
+## Recommended OV2640 settings
+
 JPEG quality uses the usual ESP32 convention: lower number means better
 quality and larger frames.
 
@@ -465,8 +542,7 @@ quality and larger frames.
 - Current `VGA/quality=10` is clear but bandwidth-heavy. It measured well on
   this network but leaves the PC detector slower than the incoming stream.
 
-Common fixes
-------------
+## Common fixes
 
 - No stream: verify the serial `Stream URL`, use `/stream` rather than `/`,
   and ensure the PC and ESP32 are on the same 2.4 GHz network.
@@ -479,6 +555,7 @@ Common fixes
 > confidence slider for false cup detections and using the COCO detector for
 > cups. That detector and advice are no longer applicable. The former guide
 > also noted that COCO YOLO had no pen class and advised using `r` for pens.
+
 - CSRT unavailable: install from `python/requirements.txt`; it requires
   `opencv-contrib-python`, not only `opencv-python`.
 - Torch does not illuminate: test

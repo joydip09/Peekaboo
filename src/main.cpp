@@ -11,6 +11,8 @@ constexpr char STREAM_BOUNDARY[] = "frame";
 constexpr uint8_t TORCH_PIN = 4;
 constexpr uint8_t TORCH_CHANNEL = 1;
 WiFiServer server(HTTP_PORT);
+uint32_t lastWiFiCheck = 0;
+uint8_t consecutiveCaptureFailures = 0;
 
 void setTorchLevel(int level) {
   level = constrain(level, 0, 100);
@@ -121,11 +123,13 @@ void sendIndex(WiFiClient& client) {
 }
 
 void sendTorchResponse(WiFiClient& client, int level) {
+  const String body = "{\"torch_level\":" + String(level) + "}\n";
   client.println("HTTP/1.1 200 OK");
   client.println("Content-Type: application/json");
+  client.printf("Content-Length: %u\r\n", body.length());
   client.println("Connection: close");
   client.println();
-  client.printf("{\"torch_level\":%d}\n", level);
+  client.print(body);
 }
 
 void serveClient(WiFiClient& client);
@@ -148,8 +152,18 @@ void streamMjpeg(WiFiClient& client) {
     camera_fb_t* frame = esp_camera_fb_get();
     if (frame == nullptr) {
       Serial.println("Camera frame capture failed");
-      break;
+      ++consecutiveCaptureFailures;
+      if (consecutiveCaptureFailures >= 3) {
+        Serial.println("Recovering camera after repeated capture failures");
+        esp_camera_deinit();
+        delay(100);
+        configureCamera();
+        consecutiveCaptureFailures = 0;
+      }
+      delay(20);
+      continue;
     }
+    consecutiveCaptureFailures = 0;
 
     client.printf("--%s\r\n", STREAM_BOUNDARY);
     client.println("Content-Type: image/jpeg");
@@ -162,8 +176,12 @@ void streamMjpeg(WiFiClient& client) {
 }
 
 void serveClient(WiFiClient& client) {
-  client.setTimeout(1000);
+  client.setTimeout(250);
   const String requestLine = client.readStringUntil('\n');
+  if (requestLine.length() == 0) {
+    client.stop();
+    return;
+  }
   while (client.connected() && client.readStringUntil('\n') != "\r") {
   }
 
@@ -205,6 +223,12 @@ void setup() {
 }
 
 void loop() {
+  if (WiFi.getMode() == WIFI_STA && WiFi.status() != WL_CONNECTED &&
+      millis() - lastWiFiCheck >= 5000) {
+    lastWiFiCheck = millis();
+    Serial.println("Wi-Fi disconnected; attempting reconnect");
+    WiFi.reconnect();
+  }
   WiFiClient client = server.accept();
   if (client) {
     serveClient(client);

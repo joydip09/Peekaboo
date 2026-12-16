@@ -1,11 +1,25 @@
-Peekaboo ESP32-CAM + PC tracker
-================================
+Peekaboo ESP32-CAM smoking-detection system
+============================================
+
+Peekaboo is a local, real-time smoking-detection system. The AI Thinker
+ESP32-CAM captures OV2640 JPEG frames and transports them over HTTP; the PC
+runs all face detection, face tracking, cigarette/smoke cue detection, smoking
+state logic, rendering, and snapshot handling. The ESP32 firmware is not an AI
+inference device.
+
+This README is the setup and operator guide. For the complete technical
+context, read these documents in order:
+
+1. `docs/ARCHITECTURE.md` — boundaries, data flow, modules, failure handling.
+2. `docs/OPERATIONS.md` — installation, flashing, running, controls, and tuning.
+3. `docs/VALIDATION.md` — physical tests, labels, metrics, and benchmark rules.
+4. `TODO.md` — roadmap status and work that remains unverified.
 
 Hardware
 --------
 - Board: AI Thinker ESP32-CAM, verified OV2640, approximately 4 MB PSRAM
 - PlatformIO environment: `[env:esp32cam]`
-- USB-UART: FTDI FT232R on `/dev/ttyUSB0`
+- USB-UART: FTDI FT232R on `/dev/ttyUSB0` in the verified setup
 - Framework: Arduino
 
 Setup and configuration
@@ -48,6 +62,30 @@ head sideways.
 
 The ESP32 performs capture and MJPEG transport only. Face detection, cup
 tracking, custom pen/ROI tracking, and smoking cues run on the PC.
+
+Phase 2 face backends
+---------------------
+Haar remains the default for compatibility. YuNet is available through the
+OpenCV Zoo model at:
+
+    models/face_detection_yunet_2023mar.onnx
+
+Run the pipeline with YuNet for comparison:
+
+    python/.venv/bin/python python/detection_pipeline.py \
+        http://<assigned-ip>/stream --mode face \
+        --face-backend yunet \
+        --yunet-model models/face_detection_yunet_2023mar.onnx
+
+Both backends use the same Kalman-assisted face tracker and association layer.
+The live 30-frame comparison on the current OV2640 stream was:
+
+- Haar: 10.81 detector FPS, 92.54 ms mean detection time, 4 detections
+- YuNet: 83.68 detector FPS, 11.95 ms mean detection time, 7 detections
+
+These are speed/count observations from one unlabeled scene, not an accuracy
+claim. Profile/frontal recall, false positives, and ID-switch rates still need
+labelled footage.
 
 Smoking mode
 ------------
@@ -101,6 +139,61 @@ hand/object movement. Changes are logged once as
 `smoking_flag_change face_id=... smoking_flag=...`; the latest aggregate result
 is available as `DetectionPipeline.last_smoking_result.smoking_flag`, with
 per-face counters in `.states`.
+
+Smoking evidence is kept in separate channels: custom-model object evidence,
+OpenCV motion evidence, and a contextual behavior score for repeated object
+evidence at the mouth region. The controller uses weighted, time-decaying
+evidence accumulation and clears on a time cooldown as well as frame gaps.
+The current `models/best.onnx` reports one class, `Smooking`; it can provide a
+smoking cue, but cannot by itself prove that cigarette and smoke are separate
+classes.
+
+Phase 3 pipeline configuration and performance
+-----------------------------------------------
+The PC pipeline now loads `config.yaml` from the project directory. It contains
+the stream URL, model paths, confidence values, stream timeouts, and detector
+intervals. Command-line options override the corresponding YAML values:
+
+    python/.venv/bin/python python/detection_pipeline.py \
+        --config config.yaml --mode smoking
+
+Face, cup, and custom-model smoking inference intervals default to `1`, which
+preserves the previous every-frame behavior. For a faster but less frequently
+updated detector, set an interval such as:
+
+    intervals:
+      face: 2
+      cup: 2
+      smoking: 2
+
+Face tracking continues on skipped face-detection frames, and the smoking
+controller continues to accumulate/decay state. Use interval values greater
+than one only after checking small-cigarette and fast-motion behavior in the
+intended scene.
+
+Rendering is isolated in `python/rendering.py`; YAML loading is isolated in
+`python/config.py`. The detector/tracker/smoking APIs remain in their existing
+modules, so the ESP32 firmware and existing preview controls are unchanged.
+
+Verified Phase 3 measurements on the live stream with YuNet, 30 processed
+frames, CPU PyTorch:
+
+- interval 1: 28.05 pipeline FPS, 1.069 s total
+- interval 3: 125.63 pipeline FPS, 0.239 s total
+
+The interval-3 result is a detector-load experiment, not an accuracy result;
+the tracker is carrying predictions between detector calls. A direct
+`models/best.onnx` ONNX Runtime benchmark measured 27.26 ms/inference on CPU.
+The RTX 4050 is present, but the installed PyTorch is `2.15.0+cpu`. The
+optional `onnxruntime-gpu` package exposed CUDA but could not initialize it
+because `libcublasLt.so.13`/CUDA 13 runtime libraries were absent, so no valid
+CUDA timing or GPU-vs-CPU accuracy comparison is claimed. The model remained on
+CPU during that test.
+
+For labelled evaluation, `python/evaluation.py` provides frame-aligned
+precision, recall, true/false-positive counts, false negatives, and false
+positives per frame. It requires annotated boxes; no accuracy is inferred from
+unlabeled live video.
 
 Reference implementations and model sources
 --------------------------------------------
@@ -177,12 +270,26 @@ Measured against the live board at 640x480, current firmware settings
 - YOLO Nano cup tracking: approximately 21.97 FPS on this PC
 - Face + cup tracking sequentially: approximately 6.77 FPS
 
-There is no explicit PC frame queue. `MjpegStream` reads and decodes in the
-same loop as detection, while the ESP32 has two camera buffers and a blocking
-single-client TCP stream. At combined detection throughput below the camera
-rate, TCP buffering can make the displayed image stale even without a Python
-queue. For lowest latency, use a producer thread with a queue of size one and
-drop old frames before detection.
+Baseline before Phase 1 used synchronous acquisition and processing:
+
+- 60 frames in 6.513 s: 9.21 wall FPS
+- Face processing throughput: 17.04 FPS
+- No queue drops were measurable because acquisition stopped during processing
+
+Phase 1 now uses a background reader and size-one latest-frame buffer:
+
+- 60 processed frames in 5.727 s: 10.48 processing-loop FPS
+- Camera decoded 94 frames: 16.41 capture FPS
+- Face processing throughput: 18.21 FPS
+- Mean processed-frame age: 0.48 ms; maximum: 22.65 ms
+- 34 frames were intentionally dropped as stale while keeping the newest frame
+- Invalid JPEG frames: 0; reconnects: 0
+
+`MjpegStream.start()` owns acquisition, `read_latest()` skips stale frames, and
+`stop()` joins the reader. `StreamStats` exposes decoded frames, invalid frames,
+reconnects, received bytes, and intentionally dropped frames. The preview and
+control-panel pipeline display/report capture FPS, processing FPS, frame age,
+processing time, and drop/reconnect counters.
 
 Recommended OV2640 settings
 ---------------------------
@@ -203,8 +310,8 @@ Common fixes
 
 - No stream: verify the serial `Stream URL`, use `/stream` rather than `/`,
   and ensure the PC and ESP32 are on the same 2.4 GHz network.
-- Stale video: lower to QVGA, raise JPEG quality number, reduce detector work,
-  or implement the size-one latest-frame queue described above.
+- Stale video: the PC now drops stale frames with the latest-frame buffer;
+  lower to QVGA or raise JPEG quality number if processing still cannot keep up.
 - False faces: keep the face mode selected, use the default stricter cascade
   settings, improve lighting, and avoid very low cup confidence values.
 - False cups: increase the Confidence slider above 0.50 or switch to face mode.

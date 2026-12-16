@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Iterable
 import warnings
 import logging
+import math
+import time
 
 import cv2
 import numpy as np
@@ -35,6 +37,7 @@ class SmokingDetection:
     score: float
     face_id: int
     track_id: int | None = None
+    evidence_type: str = "object"
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,11 @@ class SmokingState:
     hits: int
     missed_frames: int
     evidence_score: float
+    accumulated_score: float = 0.0
+    object_score: float = 0.0
+    motion_score: float = 0.0
+    behavior_score: float = 0.0
+    last_evidence_at: float | None = None
 
 
 class SmokingStateController:
@@ -69,36 +77,86 @@ class SmokingStateController:
         *,
         min_hits: int = 3,
         clear_after_frames: int = 12,
+        trigger_threshold: float = 2.2,
+        decay_seconds: float = 2.0,
+        clear_after_seconds: float = 3.0,
         on_state_change=None,
     ) -> None:
         if min_hits < 1 or clear_after_frames < 1:
             raise ValueError("min_hits and clear_after_frames must be positive")
         self.min_hits = min_hits
         self.clear_after_frames = clear_after_frames
+        self.trigger_threshold = max(0.0, float(trigger_threshold))
+        self.decay_seconds = max(0.01, float(decay_seconds))
+        self.clear_after_seconds = max(0.01, float(clear_after_seconds))
         self.on_state_change = on_state_change
         self._states: dict[int, SmokingState] = {}
 
-    def update(self, face_id: int, evidence_score: float | None) -> SmokingState:
+    def update(
+        self,
+        face_id: int,
+        evidence_score: float | None = None,
+        *,
+        object_score: float = 0.0,
+        motion_score: float = 0.0,
+        behavior_score: float = 0.0,
+        now: float | None = None,
+    ) -> SmokingState:
+        now = time.monotonic() if now is None else float(now)
         previous = self._states.get(face_id, SmokingState(face_id, False, 0, 0, 0.0))
-        if evidence_score is not None and evidence_score > 0.0:
+        legacy_evidence = evidence_score is not None and not any(
+            (object_score, motion_score, behavior_score)
+        )
+        if legacy_evidence:
+            object_score = float(evidence_score if evidence_score is not None else 0.0)
+        object_score = max(0.0, float(object_score))
+        motion_score = max(0.0, float(motion_score))
+        behavior_score = max(0.0, float(behavior_score))
+        weighted_score = (
+            0.65 * object_score + 0.20 * motion_score + 0.15 * behavior_score
+        )
+        has_evidence = weighted_score > 0.0
+        if previous.last_evidence_at is None:
+            accumulated = 0.0
+        else:
+            elapsed = max(0.0, now - previous.last_evidence_at)
+            accumulated = previous.accumulated_score * math.exp(-elapsed / self.decay_seconds)
+        if has_evidence:
+            accumulated += weighted_score
             hits = previous.hits + 1
             missed = 0
-            score = float(evidence_score)
-            flag = previous.smoking_flag or hits >= self.min_hits
+            score = weighted_score
+            last_evidence_at = now
+            flag = previous.smoking_flag or (
+                hits >= self.min_hits
+                and (legacy_evidence or accumulated >= self.trigger_threshold)
+            )
         else:
             hits = previous.hits if previous.smoking_flag else 0
             missed = previous.missed_frames + 1
             score = 0.0
-            flag = previous.smoking_flag and missed < self.clear_after_frames
+            time_expired = (
+                previous.last_evidence_at is not None
+                and now - previous.last_evidence_at >= self.clear_after_seconds
+            )
+            flag = previous.smoking_flag and missed < self.clear_after_frames and not time_expired
             if not flag:
                 hits = 0
+                accumulated = 0.0
+            last_evidence_at = previous.last_evidence_at
 
-        current = SmokingState(face_id, flag, hits, missed, score)
+        current = SmokingState(
+            face_id, flag, hits, missed, score, accumulated,
+            object_score, motion_score, behavior_score, last_evidence_at,
+        )
         self._states[face_id] = current
         if current.smoking_flag != previous.smoking_flag:
             LOGGER.info(
-                "smoking_flag_change face_id=%s smoking_flag=%s hits=%s missed_frames=%s score=%.3f",
-                face_id, current.smoking_flag, current.hits, current.missed_frames, current.evidence_score,
+                "smoking_flag_change face_id=%s smoking_flag=%s hits=%s missed_frames=%s "
+                "score=%.3f accumulated=%.3f object=%.3f motion=%.3f behavior=%.3f",
+                face_id, current.smoking_flag, current.hits, current.missed_frames,
+                current.evidence_score, current.accumulated_score, current.object_score,
+                current.motion_score, current.behavior_score,
             )
             if self.on_state_change is not None:
                 self.on_state_change((face_id, previous.smoking_flag, current.smoking_flag))
@@ -191,6 +249,9 @@ class SmokingDetector:
         motion_threshold: float = 0.06,
         min_hits: int = 5,
         clear_after_frames: int = 20,
+        trigger_threshold: float = 1.5,
+        decay_seconds: float = 2.0,
+        clear_after_seconds: float = 3.0,
         on_state_change=None,
     ) -> None:
         self.model_path = Path(model_path) if model_path else None
@@ -198,9 +259,14 @@ class SmokingDetector:
         self.motion_threshold = motion_threshold
         self.faces = FaceContextTracker()
         self._previous_gray: dict[int, np.ndarray] = {}
+        self._motion_streak: dict[int, int] = {}
+        self.last_detections: tuple[SmokingDetection, ...] | None = None
         self.state = SmokingStateController(
             min_hits=min_hits,
             clear_after_frames=clear_after_frames,
+            trigger_threshold=trigger_threshold,
+            decay_seconds=decay_seconds,
+            clear_after_seconds=clear_after_seconds,
             on_state_change=on_state_change,
         )
         self.model = None
@@ -321,33 +387,83 @@ class SmokingDetector:
         score = float(np.clip(motion_ratio * 4.0, 0.0, 0.85))
         bbox = (left, top, width, height)
         return [
-            SmokingDetection("smoke", bbox, score, score, track.track_id),
-            SmokingDetection("smoking_cue", bbox, score * 0.75, score * 0.75, track.track_id),
+            SmokingDetection("smoke", bbox, score, score, track.track_id, None, "motion"),
+            SmokingDetection("smoking_cue", bbox, score * 0.75, score * 0.75, track.track_id, None, "motion"),
         ]
 
-    def update(self, frame: np.ndarray, faces: Iterable[Detection]) -> SmokingFrameResult:
+    def _behavior_score(
+        self, frame_shape: tuple[int, int], track: SmokingFaceTrack,
+        detections: Iterable[SmokingDetection],
+    ) -> float:
+        """Score repeated object evidence located at the mouth region."""
+        left, top, width, height = self._mouth_region(frame_shape, track.bbox)
+        right, bottom = left + width, top + height
+        return max(
+            (
+                detection.score
+                for detection in detections
+                if detection.evidence_type == "object"
+                and left <= detection.bbox[0] + detection.bbox[2] // 2 <= right
+                and top <= detection.bbox[1] + detection.bbox[3] // 2 <= bottom
+            ),
+            default=0.0,
+        )
+
+    def update(
+        self,
+        frame: np.ndarray,
+        faces: Iterable[Detection],
+        *,
+        run_inference: bool = True,
+    ) -> SmokingFrameResult:
         tracks = self.faces.update(faces)
         detections: list[SmokingDetection] = []
         active_ids = set()
         for track in tracks:
             active_ids.add(track.track_id)
-            if self.using_custom_model:
+            if self.using_custom_model and not run_inference:
+                detections.extend(
+                    item for item in (self.last_detections or ())
+                    if item.face_id == track.track_id
+                )
+            elif self.using_custom_model:
                 detections.extend(self._custom_detections(frame, track))
             else:
                 detections.extend(self._fallback_detections(frame, track))
-        evidence_by_face: dict[int, float] = {}
+        if self.using_custom_model and run_inference:
+            self.last_detections = tuple(detections)
+        object_by_face: dict[int, float] = {}
+        motion_by_face: dict[int, float] = {}
         for detection in detections:
-            evidence_by_face[detection.face_id] = max(
-                evidence_by_face.get(detection.face_id, 0.0), detection.score
+            destination = object_by_face if detection.evidence_type == "object" else motion_by_face
+            destination[detection.face_id] = max(destination.get(detection.face_id, 0.0), detection.score)
+        behavior_by_face: dict[int, float] = {}
+        for track in tracks:
+            if motion_by_face.get(track.track_id, 0.0) > 0.0:
+                self._motion_streak[track.track_id] = self._motion_streak.get(track.track_id, 0) + 1
+            else:
+                self._motion_streak[track.track_id] = 0
+            behavior_by_face[track.track_id] = self._behavior_score(
+                frame.shape[:2], track, detections
             )
         states = tuple(
-            self.state.update(track.track_id, evidence_by_face.get(track.track_id))
+            self.state.update(
+                track.track_id,
+                object_score=object_by_face.get(track.track_id, 0.0),
+                motion_score=motion_by_face.get(track.track_id, 0.0),
+                behavior_score=(
+                    behavior_by_face.get(track.track_id, 0.0)
+                    if self._motion_streak.get(track.track_id, 0) >= 2
+                    else 0.0
+                ),
+            )
             for track in tracks
         )
         active_ids = {track.track_id for track in tracks}
         self.state.forget(active_ids)
         for old_id in set(self._previous_gray) - active_ids:
             self._previous_gray.pop(old_id, None)
+            self._motion_streak.pop(old_id, None)
         return SmokingFrameResult(
             tuple(tracks), tuple(detections), states,
             any(item.smoking_flag for item in states),

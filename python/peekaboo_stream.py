@@ -7,6 +7,7 @@ vision consumers can use the same decoded frames without opening a preview.
 from __future__ import annotations
 
 import argparse
+import threading
 import time
 from dataclasses import dataclass
 from typing import Iterator
@@ -24,6 +25,54 @@ class StreamFrame:
     image: np.ndarray
     captured_at: float
     sequence: int
+
+
+@dataclass(frozen=True)
+class StreamStats:
+    decoded_frames: int
+    invalid_frames: int
+    reconnects: int
+    bytes_received: int
+    dropped_frames: int
+
+
+class LatestFrameBuffer:
+    """Thread-safe size-one buffer that always exposes the newest frame."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._latest: StreamFrame | None = None
+        self._delivered_sequence = -1
+        self.dropped_frames = 0
+
+    def publish(self, frame: StreamFrame) -> None:
+        with self._condition:
+            if (
+                self._latest is not None
+                and self._latest.sequence > self._delivered_sequence
+                and self._latest.sequence < frame.sequence
+            ):
+                self.dropped_frames += frame.sequence - self._latest.sequence
+            self._latest = frame
+            self._condition.notify_all()
+
+    def read(self, *, after_sequence: int = -1, timeout: float | None = None) -> StreamFrame | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._condition:
+            while self._latest is None or self._latest.sequence <= after_sequence:
+                if deadline is None:
+                    self._condition.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._condition.wait(remaining)
+            self._delivered_sequence = self._latest.sequence
+            return self._latest
+
+    def wake(self) -> None:
+        with self._condition:
+            self._condition.notify_all()
 
 
 class MjpegStream:
@@ -49,6 +98,14 @@ class MjpegStream:
         self.reconnect_delay = reconnect_delay
         self.max_buffer_bytes = max_buffer_bytes
         self._sequence = 0
+        self._latest = LatestFrameBuffer()
+        self._stop_event = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self._stats_lock = threading.Lock()
+        self._decoded_frames = 0
+        self._invalid_frames = 0
+        self._reconnects = 0
+        self._bytes_received = 0
 
     def _open(self):
         request = Request(self.url, headers={"User-Agent": "peekaboo-stream/1.0"})
@@ -58,18 +115,76 @@ class MjpegStream:
         response.fp.raw._sock.settimeout(self.read_timeout)
         return response
 
+    @property
+    def stats(self) -> StreamStats:
+        with self._stats_lock:
+            return StreamStats(
+                self._decoded_frames,
+                self._invalid_frames,
+                self._reconnects,
+                self._bytes_received,
+                self._latest.dropped_frames,
+            )
+
+    def start(self) -> "MjpegStream":
+        """Start background acquisition with a latest-frame-only buffer."""
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            return self
+        self._stop_event.clear()
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop,
+            name="peekaboo-mjpeg-reader",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._latest.wake()
+        if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
+            self._reader_thread.join(timeout=max(1.0, self.read_timeout + 0.5))
+        self._reader_thread = None
+
+    def read_latest(self, *, after_sequence: int = -1, timeout: float = 1.0) -> StreamFrame | None:
+        """Read the newest frame, skipping any frames accumulated meanwhile."""
+        self.start()
+        return self._latest.read(after_sequence=after_sequence, timeout=timeout)
+
+    def iter_latest(self) -> Iterator[StreamFrame]:
+        """Yield frames from the background latest-frame buffer."""
+        self.start()
+        sequence = -1
+        while not self._stop_event.is_set():
+            packet = self.read_latest(after_sequence=sequence, timeout=1.0)
+            if packet is None:
+                continue
+            sequence = packet.sequence
+            yield packet
+
+    def _reader_loop(self) -> None:
+        try:
+            for packet in self.iter_frames():
+                if self._stop_event.is_set():
+                    break
+                self._latest.publish(packet)
+        finally:
+            self._latest.wake()
+
     def iter_frames(self) -> Iterator[StreamFrame]:
         """Yield valid BGR frames, reconnecting after stream failures."""
 
-        buffer = bytearray()
-        while True:
+        while not self._stop_event.is_set():
             response = None
+            buffer = bytearray()
             try:
                 response = self._open()
-                while True:
+                while not self._stop_event.is_set():
                     chunk = response.read(8192)
                     if not chunk:
                         raise ConnectionError("camera closed the MJPEG stream")
+                    with self._stats_lock:
+                        self._bytes_received += len(chunk)
                     buffer.extend(chunk)
                     if len(buffer) > self.max_buffer_bytes:
                         # Keep only data from the most recent JPEG marker. This
@@ -91,19 +206,29 @@ class MjpegStream:
 
                         jpeg = bytes(buffer[start : end + 2])
                         del buffer[: end + 2]
+                        captured_at = time.monotonic()
                         encoded = np.frombuffer(jpeg, dtype=np.uint8)
-                        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                        try:
+                            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                        except cv2.error:
+                            image = None
                         if image is None or image.size == 0:
+                            with self._stats_lock:
+                                self._invalid_frames += 1
                             continue
 
                         self._sequence += 1
+                        with self._stats_lock:
+                            self._decoded_frames += 1
                         yield StreamFrame(
                             image=image,
-                            captured_at=time.monotonic(),
+                            captured_at=captured_at,
                             sequence=self._sequence,
                         )
             except (OSError, URLError, TimeoutError, ConnectionError, ValueError):
-                time.sleep(self.reconnect_delay)
+                with self._stats_lock:
+                    self._reconnects += 1
+                self._stop_event.wait(self.reconnect_delay)
             finally:
                 if response is not None:
                     response.close()
@@ -122,22 +247,28 @@ def show_preview(stream: MjpegStream, window_name: str = "Peekaboo ESP32-CAM") -
     fps = 0.0
     fps_started = time.monotonic()
     last_frame_time = fps_started
+    last_sequence = -1
 
     try:
-        for packet in stream.iter_frames():
+        stream.start()
+        while True:
+            packet = stream.read_latest(after_sequence=last_sequence, timeout=1.0)
+            if packet is None:
+                continue
+            last_sequence = packet.sequence
             now = time.monotonic()
-            if now - last_frame_time > 2.0:
+            if now - fps_started >= 1.0:
+                fps = frame_count / max(0.001, now - fps_started)
                 frame_count = 0
                 fps_started = now
             frame_count += 1
-            elapsed = now - fps_started
-            if elapsed >= 0.5:
-                fps = frame_count / elapsed
 
             preview = packet.image.copy()
             cv2.putText(
                 preview,
-                f"FPS: {fps:.1f}  Frame: {packet.sequence}",
+                f"FPS: {fps:.1f}  Frame: {packet.sequence}  "
+                f"Age: {(now - packet.captured_at) * 1000:.0f}ms  "
+                f"Drop: {stream.stats.dropped_frames}",
                 (12, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
@@ -152,6 +283,7 @@ def show_preview(stream: MjpegStream, window_name: str = "Peekaboo ESP32-CAM") -
             if key in (ord("q"), 27):
                 break
     finally:
+        stream.stop()
         cv2.destroyAllWindows()
 
 

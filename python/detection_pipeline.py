@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import time
+import warnings
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -22,8 +23,12 @@ import numpy as np
 
 try:
     from .peekaboo_stream import MjpegStream
+    from .config import load_config
+    from .rendering import draw_detections, draw_quit_smoking_overlay, draw_roi
 except ImportError:  # Allow: python python/detection_pipeline.py
     from peekaboo_stream import MjpegStream
+    from config import load_config
+    from rendering import draw_detections, draw_quit_smoking_overlay, draw_roi
 
 
 class Mode(str, Enum):
@@ -150,6 +155,10 @@ class FaceDetector:
         min_neighbors: int = 8,
         min_size: int = 80,
         profile_min_neighbors: int = 5,
+        *,
+        backend: str = "haar",
+        yunet_model: str | Path | None = None,
+        yunet_score_threshold: float = 0.6,
     ) -> None:
         frontal_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         profile_path = cv2.data.haarcascades + "haarcascade_profileface.xml"
@@ -161,6 +170,25 @@ class FaceDetector:
         self.min_neighbors = min_neighbors
         self.profile_min_neighbors = profile_min_neighbors
         self.min_size = (min_size, min_size)
+        self.backend = "haar"
+        self.yunet = None
+        if backend not in {"haar", "yunet"}:
+            raise ValueError("face backend must be 'haar' or 'yunet'")
+        if backend == "yunet":
+            model_path = Path(yunet_model) if yunet_model else None
+            if model_path is not None and model_path.is_file() and hasattr(cv2, "FaceDetectorYN"):
+                try:
+                    self.yunet = cv2.FaceDetectorYN.create(
+                        str(model_path), "", (320, 320), yunet_score_threshold, 0.3, 5000
+                    )
+                    self.backend = "yunet"
+                except cv2.error as error:
+                    warnings.warn(f"Could not load YuNet face model: {error}; using Haar", RuntimeWarning)
+            else:
+                warnings.warn(
+                    f"YuNet model unavailable at {model_path}; using Haar face detection",
+                    RuntimeWarning,
+                )
 
     def _detect_cascade(
         self,
@@ -195,6 +223,20 @@ class FaceDetector:
         return kept
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
+        if self.backend == "yunet" and self.yunet is not None:
+            height, width = frame.shape[:2]
+            self.yunet.setInputSize((width, height))
+            _, faces = self.yunet.detect(frame)
+            if faces is None:
+                return []
+            return [
+                Detection(
+                    "face",
+                    float(row[14]),
+                    (int(row[0]), int(row[1]), max(1, int(row[2])), max(1, int(row[3]))),
+                )
+                for row in faces
+            ]
         gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
         detections = self._detect_cascade(self.cascade, gray, self.min_neighbors)
         detections.extend(
@@ -231,6 +273,7 @@ def _bbox_iou(first: tuple[int, int, int, int], second: tuple[int, int, int, int
 class _FaceTrackState:
     detection: Detection
     missed: int = 0
+    kalman: cv2.KalmanFilter | None = None
 
 
 class FaceTrackManager:
@@ -242,47 +285,116 @@ class FaceTrackManager:
         iou_threshold: float = 0.20,
         max_missed: int = 4,
         smoothing: float = 0.65,
+        use_kalman: bool = True,
     ) -> None:
         self.iou_threshold = iou_threshold
         self.max_missed = max(0, int(max_missed))
         self.smoothing = float(np.clip(smoothing, 0.0, 1.0))
+        self.use_kalman = use_kalman
         self._next_id = 1
         self._tracks: dict[int, _FaceTrackState] = {}
 
+    @staticmethod
+    def _new_kalman(bbox: tuple[int, int, int, int]) -> cv2.KalmanFilter:
+        x, y, width, height = bbox
+        filter_ = cv2.KalmanFilter(8, 4)
+        filter_.transitionMatrix = np.eye(8, dtype=np.float32)
+        filter_.transitionMatrix[0, 4] = 1.0
+        filter_.transitionMatrix[1, 5] = 1.0
+        filter_.transitionMatrix[2, 6] = 1.0
+        filter_.transitionMatrix[3, 7] = 1.0
+        filter_.measurementMatrix = np.zeros((4, 8), dtype=np.float32)
+        filter_.measurementMatrix[:, :4] = np.eye(4, dtype=np.float32)
+        filter_.processNoiseCov = np.eye(8, dtype=np.float32) * 0.03
+        filter_.measurementNoiseCov = np.eye(4, dtype=np.float32) * 0.15
+        filter_.errorCovPost = np.eye(8, dtype=np.float32)
+        filter_.statePost = np.array(
+            [[x + width / 2], [y + height / 2], [width], [height], [0], [0], [0], [0]],
+            dtype=np.float32,
+        )
+        return filter_
+
+    @staticmethod
+    def _state_bbox(state_vector: np.ndarray) -> tuple[int, int, int, int]:
+        center_x, center_y, width, height = (float(value) for value in state_vector[:4, 0])
+        width, height = max(1.0, width), max(1.0, height)
+        return (
+            int(round(center_x - width / 2)),
+            int(round(center_y - height / 2)),
+            int(round(width)),
+            int(round(height)),
+        )
+
+    def _predicted_boxes(self) -> dict[int, tuple[int, int, int, int]]:
+        predicted = {}
+        for track_id, state in self._tracks.items():
+            if state.kalman is not None:
+                predicted[track_id] = self._state_bbox(state.kalman.predict())
+            else:
+                predicted[track_id] = state.detection.bbox
+        return predicted
+
     def update(self, detections: Iterable[Detection]) -> list[Detection]:
         candidates = list(detections)
-        unmatched = set(self._tracks)
+        unmatched_tracks = set(self._tracks)
+        unmatched_candidates = set(range(len(candidates)))
+        predicted = self._predicted_boxes()
         output: list[Detection] = []
-        for candidate in candidates:
-            best_id = None
-            best_overlap = self.iou_threshold
-            for track_id in unmatched:
-                overlap = _bbox_iou(candidate.bbox, self._tracks[track_id].detection.bbox)
-                if overlap > best_overlap:
-                    best_id, best_overlap = track_id, overlap
-            if best_id is None:
-                best_id = self._next_id
-                self._next_id += 1
-                tracked = Detection(candidate.label, candidate.confidence, candidate.bbox, best_id)
-                self._tracks[best_id] = _FaceTrackState(tracked)
+        pairs = []
+        for track_id in unmatched_tracks:
+            for index, candidate in enumerate(candidates):
+                overlap = _bbox_iou(candidate.bbox, predicted[track_id])
+                ax, ay, aw, ah = predicted[track_id]
+                bx, by, bw, bh = candidate.bbox
+                distance = np.hypot((ax + aw / 2) - (bx + bw / 2), (ay + ah / 2) - (by + bh / 2))
+                gate = max(aw, ah, bw, bh) * 1.5
+                if overlap >= self.iou_threshold or distance <= gate:
+                    cost = (1.0 - overlap) + 0.25 * float(distance / max(gate, 1.0))
+                    pairs.append((cost, track_id, index))
+        for _, track_id, index in sorted(pairs):
+            if track_id not in unmatched_tracks or index not in unmatched_candidates:
+                continue
+            unmatched_tracks.remove(track_id)
+            unmatched_candidates.remove(index)
+            candidate = candidates[index]
+            state = self._tracks[track_id]
+            if state.kalman is not None:
+                measurement = np.array(
+                    [[candidate.bbox[0] + candidate.bbox[2] / 2],
+                     [candidate.bbox[1] + candidate.bbox[3] / 2],
+                     [candidate.bbox[2]], [candidate.bbox[3]]],
+                    dtype=np.float32,
+                )
+                corrected = state.kalman.correct(measurement)
+                bbox = self._state_bbox(corrected)
             else:
-                unmatched.remove(best_id)
-                old = self._tracks[best_id].detection
+                old = state.detection.bbox
                 alpha = self.smoothing
                 bbox = (
-                    int(round((1.0 - alpha) * old.bbox[0] + alpha * candidate.bbox[0])),
-                    int(round((1.0 - alpha) * old.bbox[1] + alpha * candidate.bbox[1])),
-                    int(round((1.0 - alpha) * old.bbox[2] + alpha * candidate.bbox[2])),
-                    int(round((1.0 - alpha) * old.bbox[3] + alpha * candidate.bbox[3])),
+                    int(round((1.0 - alpha) * old[0] + alpha * candidate.bbox[0])),
+                    int(round((1.0 - alpha) * old[1] + alpha * candidate.bbox[1])),
+                    int(round((1.0 - alpha) * old[2] + alpha * candidate.bbox[2])),
+                    int(round((1.0 - alpha) * old[3] + alpha * candidate.bbox[3])),
                 )
-                tracked = Detection(candidate.label, candidate.confidence, bbox, best_id)
-                self._tracks[best_id] = _FaceTrackState(tracked)
+            tracked = Detection(candidate.label, candidate.confidence, bbox, track_id)
+            self._tracks[track_id] = _FaceTrackState(tracked, 0, state.kalman)
             output.append(tracked)
 
-        for track_id in unmatched:
+        for index in unmatched_candidates:
+            candidate = candidates[index]
+            track_id = self._next_id
+            self._next_id += 1
+            kalman = self._new_kalman(candidate.bbox) if self.use_kalman else None
+            tracked = Detection(candidate.label, candidate.confidence, candidate.bbox, track_id)
+            self._tracks[track_id] = _FaceTrackState(tracked, 0, kalman)
+            output.append(tracked)
+
+        for track_id in list(unmatched_tracks):
             state = self._tracks[track_id]
             state.missed += 1
             if state.missed <= self.max_missed:
+                bbox = predicted[track_id]
+                state.detection = Detection("face", state.detection.confidence, bbox, track_id)
                 output.append(state.detection)
             else:
                 self._tracks.pop(track_id, None)
@@ -370,8 +482,15 @@ class DetectionPipeline:
         cup_confidence: float = 0.50,
         smoking_model: str | None = None,
         smoking_confidence: float = 0.55,
+        face_backend: str = "haar",
+        yunet_model: str | Path | None = None,
+        face_detection_interval: int = 1,
+        cup_detection_interval: int = 1,
+        smoking_detection_interval: int = 1,
     ) -> None:
-        self.face_detector = face_detector or FaceDetector()
+        self.face_detector = face_detector or FaceDetector(
+            backend=face_backend, yunet_model=yunet_model
+        )
         self.face_tracker = FaceTrackManager()
         self.cup_detector = cup_detector
         self.cup_model = cup_model
@@ -384,6 +503,15 @@ class DetectionPipeline:
         self.smoking_paused = False
         self.smoking_min_hits = 5
         self.smoking_clear_frames = 20
+        self.face_detection_interval = max(1, int(face_detection_interval))
+        self.cup_detection_interval = max(1, int(cup_detection_interval))
+        self.smoking_detection_interval = max(1, int(smoking_detection_interval))
+        self._frame_index = 0
+        self._last_faces: list[Detection] | None = None
+        self._last_cups: list[Detection] | None = None
+        self._face_failure_reported = False
+        self._cup_failure_reported = False
+        self._smoking_failure_reported = False
 
     def _get_cup_detector(self) -> CupDetector:
         if self.cup_detector is None:
@@ -429,7 +557,18 @@ class DetectionPipeline:
         return self.smoking_detector
 
     def _tracked_faces(self, frame: np.ndarray) -> list[Detection]:
-        return self.face_tracker.update(self.face_detector.detect(frame))
+        if self._last_faces is None or (self._frame_index - 1) % self.face_detection_interval == 0:
+            try:
+                raw_faces = self.face_detector.detect(frame)
+            except Exception as error:
+                if not self._face_failure_reported:
+                    warnings.warn(f"Face detector failed; tracking will continue: {error}", RuntimeWarning)
+                    self._face_failure_reported = True
+                raw_faces = []
+            self._last_faces = self.face_tracker.update(raw_faces)
+        else:
+            self._last_faces = self.face_tracker.update([])
+        return list(self._last_faces)
 
     def detect(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
         detections: list[Detection] = []
@@ -441,11 +580,20 @@ class DetectionPipeline:
 
     def track(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
         """Run detectors while preserving YOLO tracker IDs for cups."""
+        self._frame_index += 1
         detections: list[Detection] = []
         if mode in (Mode.FACE, Mode.BOTH):
             detections.extend(self._tracked_faces(frame))
         if mode in (Mode.CUP, Mode.BOTH):
-            detections.extend(self._get_cup_detector().track(frame))
+            if self._last_cups is None or (self._frame_index - 1) % self.cup_detection_interval == 0:
+                try:
+                    self._last_cups = self._get_cup_detector().track(frame)
+                except Exception as error:
+                    if not self._cup_failure_reported:
+                        warnings.warn(f"Cup detector failed; cup detection disabled: {error}", RuntimeWarning)
+                        self._cup_failure_reported = True
+                    self._last_cups = []
+            detections.extend(self._last_cups)
         if mode == Mode.SMOKING:
             smoking = self._get_smoking_detector()
             faces = self._tracked_faces(frame)
@@ -456,7 +604,19 @@ class DetectionPipeline:
             if not self.smoking_enabled or self.smoking_paused:
                 self.last_smoking_result = None
                 return faces
-            result = smoking.update(frame, faces)
+            run_smoking_inference = (
+                not smoking.using_custom_model
+                or (self._frame_index - 1) % self.smoking_detection_interval == 0
+                or smoking.last_detections is None
+            )
+            try:
+                result = smoking.update(frame, faces, run_inference=run_smoking_inference)
+            except Exception as error:
+                if not self._smoking_failure_reported:
+                    warnings.warn(f"Smoking detector failed; smoking cues disabled: {error}", RuntimeWarning)
+                    self._smoking_failure_reported = True
+                self.last_smoking_result = None
+                return faces
             self.last_smoking_result = result
             detections.extend(
                 Detection("face", face.confidence, face.bbox, track_id=face.track_id)
@@ -590,82 +750,6 @@ class ControlPanel:
 
 
 
-def _draw_crosshair(image: np.ndarray, center: tuple[int, int], color: tuple[int, int, int]) -> None:
-    x, y = center
-    cv2.drawMarker(image, (x, y), color, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
-
-
-def draw_detections(
-    frame: np.ndarray, detections: Iterable[Detection]
-) -> list[tuple[str, tuple[int, int], tuple[int, int]]]:
-    """Draw detections and return (label, center, relative offset) targets."""
-
-    height, width = frame.shape[:2]
-    frame_center = (width // 2, height // 2)
-    _draw_crosshair(frame, frame_center, (255, 255, 255))
-    targets = []
-    colors = {"face": (255, 160, 0), "cup": (0, 210, 0)}
-
-    for detection in detections:
-        x, y, box_width, box_height = detection.bbox
-        center = detection.center
-        offset = relative_offset((width, height), center)
-        color = colors.get(detection.label, (0, 255, 255))
-        cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
-        _draw_crosshair(frame, center, color)
-        label = (
-            f"{detection.label}"
-            f"#{detection.track_id} " if detection.track_id is not None else f"{detection.label} "
-        ) + (
-            f"{detection.confidence:.2f} "
-            f"({center[0]},{center[1]}) d=({offset[0]},{offset[1]})"
-        )
-        text_y = max(20, y - 8)
-        cv2.putText(frame, label, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
-        targets.append((detection.label, center, offset))
-    return targets
-
-
-def draw_quit_smoking_overlay(frame: np.ndarray, smoking_flag: bool) -> None:
-    """Draw a high-visibility warning over the stream when smoking is flagged."""
-
-    if not smoking_flag:
-        return
-    height, width = frame.shape[:2]
-    banner_height = max(56, min(100, height // 5))
-    cv2.rectangle(frame, (0, 0), (width, banner_height), (0, 0, 180), -1)
-    cv2.putText(
-        frame,
-        "QUIT SMOKING",
-        (max(12, width // 2 - 150), max(42, banner_height - 24)),
-        cv2.FONT_HERSHEY_DUPLEX,
-        max(0.8, min(1.5, width / 500.0)),
-        (255, 255, 255),
-        3,
-        cv2.LINE_AA,
-    )
-
-
-def draw_roi(
-    frame: np.ndarray,
-    bbox: tuple[int, int, int, int] | None,
-    status: TrackingStatus,
-    tracker_id: str,
-) -> tuple[str, tuple[int, int], tuple[int, int]] | None:
-    if bbox is None:
-        return None
-    height, width = frame.shape[:2]
-    x, y, box_width, box_height = bbox
-    center = (x + box_width // 2, y + box_height // 2)
-    offset = relative_offset((width, height), center)
-    color = (0, 165, 255) if status != TrackingStatus.LOST else (0, 0, 255)
-    cv2.rectangle(frame, (x, y), (x + box_width, y + box_height), color, 2)
-    _draw_crosshair(frame, center, color)
-    label = f"{tracker_id} {status.value} ({center[0]},{center[1]}) d=({offset[0]},{offset[1]})"
-    cv2.putText(frame, label, (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
-    return tracker_id, center, offset
-
-
 def run_preview(
     stream: MjpegStream,
     pipeline: DetectionPipeline,
@@ -682,10 +766,21 @@ def run_preview(
     frame_count = 0
     fps_started = time.monotonic()
     fps = 0.0
+    capture_fps = 0.0
+    last_stats_time = fps_started
+    last_decoded_frames = 0
+    last_sequence = -1
+    last_processing_ms = 0.0
     previous_quit_flag = False
 
     try:
-        for packet in stream.iter_frames():
+        stream.start()
+        while True:
+            packet = stream.read_latest(after_sequence=last_sequence, timeout=1.0)
+            if packet is None:
+                continue
+            last_sequence = packet.sequence
+            processing_start = time.monotonic()
             state = controls.read()
             pipeline.set_confidence(state.confidence)
             pipeline.configure_smoking(
@@ -725,11 +820,22 @@ def run_preview(
             now = time.monotonic()
             frame_count += 1
             elapsed = now - fps_started
-            if elapsed >= 0.5:
-                fps = frame_count / elapsed
+            last_processing_ms = (now - processing_start) * 1000.0
+            if elapsed >= 1.0:
+                fps = frame_count / max(0.001, elapsed)
+                frame_count = 0
+                fps_started = now
+            stats = stream.stats
+            stats_elapsed = now - last_stats_time
+            if stats_elapsed >= 1.0:
+                capture_fps = (stats.decoded_frames - last_decoded_frames) / stats_elapsed
+                last_decoded_frames = stats.decoded_frames
+                last_stats_time = now
             cv2.putText(
                 frame,
-                f"mode: {state.mode.value}  conf: {state.confidence:.2f}  FPS: {fps:.1f}",
+                f"mode: {state.mode.value} conf: {state.confidence:.2f} "
+                f"cap: {capture_fps:.1f} proc: {fps:.1f} "
+                f"age: {(now - packet.captured_at) * 1000:.0f}ms drop: {stats.dropped_frames}",
                 (12, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.65,
@@ -742,13 +848,23 @@ def run_preview(
             if targets:
                 _, _, (dx, dy) = targets[0]
                 send_target_offset(dx, dy)
-            if now - last_report >= 0.5:
+            if now - last_report >= 1.0:
                 for label, center, offset in targets:
                     print(
                         f"target={label} center=({center[0]},{center[1]}) "
                         f"relative_to_frame_center=({offset[0]},{offset[1]})",
                         flush=True,
                     )
+                print(
+                    f"performance capture_fps={capture_fps:.2f} "
+                    f"processing_fps={fps:.2f} "
+                    f"frame_age_ms={(now - packet.captured_at) * 1000:.1f} "
+                    f"processing_ms={last_processing_ms:.1f} "
+                    f"dropped_frames={stats.dropped_frames} "
+                    f"invalid_frames={stats.invalid_frames} "
+                    f"reconnects={stats.reconnects}",
+                    flush=True,
+                )
                 last_report = now
 
             quit_triggered = smoking_flag and not previous_quit_flag
@@ -784,28 +900,56 @@ def run_preview(
             elif key == ord("x"):
                 roi.clear()
     finally:
+        stream.stop()
         controls.close()
         cv2.destroyAllWindows()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("url", nargs="?", default="http://192.168.10.93/stream")
-    parser.add_argument("--mode", choices=[mode.value for mode in Mode], default=Mode.BOTH.value)
-    parser.add_argument("--model", default="yolo11n.pt", help="Ultralytics Nano model path/name")
+    parser.add_argument("url", nargs="?", default=None)
+    parser.add_argument("--config", type=Path, default=Path("config.yaml"))
+    parser.add_argument("--mode", choices=[mode.value for mode in Mode], default=None)
+    parser.add_argument("--model", default=None, help="Ultralytics Nano model path/name")
     parser.add_argument("--smoking-model", default=None, help="Optional fine-tuned smoking/cigarette YOLO weights")
-    parser.add_argument("--confidence", type=float, default=0.50)
+    parser.add_argument("--face-backend", choices=["haar", "yunet"], default=None)
+    parser.add_argument(
+        "--yunet-model",
+        type=Path,
+        default=None,
+        help="YuNet face model used when --face-backend yunet",
+    )
+    parser.add_argument("--confidence", type=float, default=None)
     parser.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
     args = parser.parse_args()
 
-    stream = MjpegStream(args.url)
-    configure_torch_callback(http_torch_callback(args.url), enabled=True)
-    pipeline = DetectionPipeline(
-        cup_model=args.model,
-        cup_confidence=args.confidence,
-        smoking_model=args.smoking_model,
+    config = load_config(args.config)
+    url = args.url or config.stream.url
+    mode = Mode(args.mode or config.mode)
+    cup_model = args.model or config.cup_model
+    confidence = args.confidence if args.confidence is not None else config.cup_confidence
+    smoking_model = args.smoking_model if args.smoking_model is not None else config.smoking_model
+    face_backend = args.face_backend or config.face_backend
+    yunet_model = args.yunet_model or Path(config.yunet_model)
+    stream = MjpegStream(
+        url,
+        connect_timeout=config.stream.connect_timeout,
+        read_timeout=config.stream.read_timeout,
+        reconnect_delay=config.stream.reconnect_delay,
     )
-    run_preview(stream, pipeline, Mode(args.mode), args.snapshot_dir)
+    configure_torch_callback(http_torch_callback(url), enabled=True)
+    pipeline = DetectionPipeline(
+        cup_model=cup_model,
+        cup_confidence=confidence,
+        smoking_model=smoking_model,
+        smoking_confidence=config.smoking_confidence,
+        face_backend=face_backend,
+        yunet_model=yunet_model,
+        face_detection_interval=config.face_detection_interval,
+        cup_detection_interval=config.cup_detection_interval,
+        smoking_detection_interval=config.smoking_detection_interval,
+    )
+    run_preview(stream, pipeline, mode, args.snapshot_dir)
     return 0
 
 

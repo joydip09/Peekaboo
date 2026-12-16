@@ -1,6 +1,7 @@
 .pio
 include/secrets.h
 python/.venv/
+__pycache__/
 *.pt
 snapshots/
 .vscode/.browse.c_cpp.db*

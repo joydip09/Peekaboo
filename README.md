@@ -1,101 +1,116 @@
-Peekaboo ESP32-CAM firmware
-============================
+Peekaboo ESP32-CAM + PC tracker
+================================
 
-Current target
---------------
-- Board: AI Thinker ESP32-CAM (`esp32cam`)
-- MCU: ESP32-D0WD-V3, dual-core, 240 MHz
-- Flash: 4 MB
-- PSRAM: approximately 4 MB
-- Camera: OV2640, sensor PID 0x0026
-- USB-UART: FTDI FT232R at `/dev/ttyUSB0`
+Hardware
+--------
+- Board: AI Thinker ESP32-CAM, verified OV2640, approximately 4 MB PSRAM
+- PlatformIO environment: `[env:esp32cam]`
+- USB-UART: FTDI FT232R on `/dev/ttyUSB0`
 - Framework: Arduino
 
-Implemented
------------
-- PlatformIO environment changed from the mismatched ESP32-S3 target to `[env:esp32cam]`.
-- Temporary hardware probe replaced with the streaming firmware in `src/main.cpp`.
-- AI-Thinker camera pinout configured for the verified OV2640.
-- JPEG capture uses PSRAM frame buffers when PSRAM is available.
-- Firmware serves an MJPEG stream at `/stream` and a simple viewer at `/`.
-- ESP32 performs camera capture and transport only; no image processing or object detection is included.
-- Wi-Fi credentials are kept in the ignored local file `include/secrets.h`.
-- If station mode cannot connect, the firmware starts an access point and prints its IP and stream URL.
-
-Verified work
--------------
-- `pio run -e esp32cam`: successful.
-- `pio run -e esp32cam -t upload`: successful to `/dev/ttyUSB0`.
-- Fresh serial output at 115200 confirmed camera initialization, OV2640 PID 0x0026, PSRAM, access-point startup, and the stream URL.
-
-Before station-mode use
+Setup and configuration
 -----------------------
-1. Edit `include/secrets.h` with the 2.4 GHz Wi-Fi SSID and password.
-2. Run `pio run -e esp32cam -t upload`.
-3. Open the printed `http://<assigned-ip>/stream` URL.
+1. Edit local Wi-Fi credentials in `include/secrets.h`. This file is gitignored.
+2. Create/install the PC environment:
 
-Python MJPEG client
+       python3 -m venv python/.venv
+       python/.venv/bin/pip install -r python/requirements.txt
+
+3. The PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
+   Ultralytics YOLO Nano. The first cup run downloads `yolo11n.pt`.
+
+Flash the ESP32-CAM
 -------------------
-The host-side OpenCV client is `python/peekaboo_stream.py`. A project-local
-virtual environment is in `python/.venv/` and is gitignored. Install its
-requirements with:
+From the project directory:
 
-    python3 -m venv python/.venv
-    python/.venv/bin/pip install -r python/requirements.txt
+    pio run -e esp32cam
+    pio run -e esp32cam -t upload
 
-Run the preview with:
+The port is fixed in `platformio.ini` as `/dev/ttyUSB0`. Monitor at 115200:
 
-    python/.venv/bin/python python/peekaboo_stream.py http://<assigned-ip>/stream
+    pio device monitor -p /dev/ttyUSB0 -b 115200
 
-The client reconnects after dropped connections, discards corrupted JPEGs,
-bounds its input buffer, reports measured FPS, and exits on `q` or Escape.
-Use `MjpegStream.iter_frames()` for frame metadata or `MjpegStream.frames()`
-when a detector or tracker should consume decoded BGR frames without opening a
-preview window.
+The serial log prints the assigned IP and stream URL. GPIO0 did not need to be
+held manually with the verified FT232R adapter.
 
-PC detection pipeline
----------------------
-`python/detection_pipeline.py` adds modular PC-side detection. The ESP32-CAM
-still performs capture and transport only. Face detection uses the OpenCV
-frontal-face cascade. Cup detection uses the open-source Ultralytics YOLO Nano
-model (`yolo11n.pt`, COCO cup class). The first cup-mode run downloads the
-small model weights if they are not already present.
-
-Run the combined face/cup preview with:
-
-    python/.venv/bin/python python/detection_pipeline.py http://<assigned-ip>/stream
-
-The separate `Peekaboo controls` window provides runtime controls:
-
-- `Mode 0=face 1=cup 2=both`: target selection/mode
-- `Confidence %`: live cup detector confidence threshold
-- `Overlays 0/1`: show or hide boxes, labels, and crosshairs
-- `Save snapshot`: save the next annotated frame under `snapshots/`
-- `Torch %`: reserved control slider; transport is disabled until a controller callback is wired
-
-Keyboard controls:
-
-- `r`: select a custom ROI
-- `x`: clear the ROI tracker
-- `q` or Escape: exit
-
-Each detection draws a box, label, confidence, center crosshair, and center
-coordinates. Cup detections use persistent Ultralytics `track()` IDs. The
-console reports target offsets `(dx, dy)` relative to the frame center.
-
-Custom ROI tracking
+Run the PC pipeline
 -------------------
-Press `r` in the preview, then drag a box around a pen or any custom target and
-press Enter. The ROI is tracked with OpenCV CSRT, independent of the detector
-classes. Its centroid is reported frame-to-frame with these statuses:
 
-- `DETECTED`: ROI was just selected
-- `TRACKED`: CSRT updated the ROI successfully
-- `LOST`: CSRT failed to update it; press `r` to select again
+    python/.venv/bin/python python/detection_pipeline.py \
+        http://<assigned-ip>/stream
 
-Press `x` to clear the ROI. The window also supports `f` (face), `c` (cup), `b`
-(both), and `q`/Escape (quit). `DetectionPipeline.track(frame, mode)` is
-independent of the OpenCV window and can feed a tracker or other vision
-consumer directly.
+The ESP32 performs capture and MJPEG transport only. Face detection, cup
+tracking, and custom pen/ROI tracking run on the PC.
 
-The local `include/secrets.h` file must never be committed.
+Controls
+--------
+The `Peekaboo controls` window provides:
+
+- Mode: face, cup, or both
+- Confidence: live YOLO cup threshold; the default is 0.50
+- Overlays: show/hide boxes, labels, and crosshairs
+- Save snapshot: saves the next annotated frame under `snapshots/`
+- Torch: sends `/torch?level=0..100` to the ESP32 flash LED on GPIO4
+
+Preview keys:
+
+- `r`: drag-select a custom target such as a pen, then press Enter
+- `x`: clear the CSRT ROI tracker
+- `q` or Escape: quit
+
+ROI status is `DETECTED`, `TRACKED`, or `LOST`, with centroid and frame-center
+offset printed to the console. Cup detections use persistent YOLO tracker IDs.
+
+Performance audit
+-----------------
+Measured against the live board at 640x480, current firmware settings
+`FRAMESIZE_VGA`, `jpeg_quality=10`, two PSRAM frame buffers, and
+`CAMERA_GRAB_LATEST`:
+
+- 125 decoded frames in 8.03 s: 15.57 FPS
+- Average JPEG: 17,032 bytes; range 16,115-17,560 bytes
+- Network rate: approximately 2.14 Mbit/s
+- Stream decode alone: approximately 8.5% of one CPU core
+- OpenCV Haar face detection: approximately 9.55 FPS on this PC
+- YOLO Nano cup tracking: approximately 21.97 FPS on this PC
+- Face + cup tracking sequentially: approximately 6.77 FPS
+
+There is no explicit PC frame queue. `MjpegStream` reads and decodes in the
+same loop as detection, while the ESP32 has two camera buffers and a blocking
+single-client TCP stream. At combined detection throughput below the camera
+rate, TCP buffering can make the displayed image stale even without a Python
+queue. For lowest latency, use a producer thread with a queue of size one and
+drop old frames before detection.
+
+Recommended OV2640 settings
+---------------------------
+JPEG quality uses the usual ESP32 convention: lower number means better
+quality and larger frames.
+
+- Smooth face/cup tracking: `FRAMESIZE_QVGA` (320x240), `jpeg_quality=12..15`,
+  `fb_count=2`, PSRAM buffers. This reduces bandwidth and detector CPU load.
+- General-purpose balance: `FRAMESIZE_VGA` (640x480), `jpeg_quality=12..15`.
+  Use this when the face or cup is small in the image.
+- Pen/custom ROI: start with VGA for spatial detail. If motion latency matters
+  more than detail, use QVGA and select a sufficiently large ROI.
+- Current `VGA/quality=10` is clear but bandwidth-heavy. It measured well on
+  this network but leaves the PC detector slower than the incoming stream.
+
+Common fixes
+------------
+
+- No stream: verify the serial `Stream URL`, use `/stream` rather than `/`,
+  and ensure the PC and ESP32 are on the same 2.4 GHz network.
+- Stale video: lower to QVGA, raise JPEG quality number, reduce detector work,
+  or implement the size-one latest-frame queue described above.
+- False faces: keep the face mode selected, use the default stricter cascade
+  settings, improve lighting, and avoid very low cup confidence values.
+- False cups: increase the Confidence slider above 0.50 or switch to face mode.
+  COCO YOLO does not contain a pen class; use `r` for pens.
+- CSRT unavailable: install from `python/requirements.txt`; it requires
+  `opencv-contrib-python`, not only `opencv-python`.
+- Torch does not illuminate: test
+  `http://<assigned-ip>/torch?level=100`; a successful JSON response confirms
+  the control path. GPIO4 is the verified AI-Thinker flash-LED pin.
+- Upload failure: check that `/dev/ttyUSB0` exists, close serial monitors, and
+  use the FT232R adapter's boot/reset wiring or hold GPIO0 low during upload.

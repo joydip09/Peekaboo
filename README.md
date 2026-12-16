@@ -11,13 +11,26 @@ inference device.
 > `cup`/`both` modes have been discontinued. Retained historical details below
 > are marked and are not current setup or runtime instructions.
 
-This README is the setup and operator guide. For the complete technical
-context, read these documents in order:
+## Index
 
-1. `docs/ARCHITECTURE.md` — boundaries, data flow, modules, failure handling.
-2. `docs/OPERATIONS.md` — installation, flashing, running, controls, and tuning.
-3. `docs/VALIDATION.md` — physical tests, labels, metrics, and benchmark rules.
-4. `TODO.md` — roadmap status and work that remains unverified.
+- [Quick setup](#quick-setup)
+- [Optional Python profiles](#optional-python-profiles)
+- [Hardware](#hardware)
+- [Flash the ESP32-CAM](#flash-the-esp32-cam)
+- [Run the PC pipeline](#run-the-pc-pipeline)
+- [Face backends](#phase-2-face-backends)
+- [Smoking mode](#smoking-mode)
+- [Pipeline configuration](#phase-3-pipeline-configuration-and-performance)
+- [Browser control panel](#local-graphical-control-panel)
+- [CPU benchmark](#controlled-cpu-benchmark)
+- [CUDA installation and benchmark](#cuda-installation-and-benchmark)
+- [Direct command-line controls](#direct-command-line-controls)
+- [Threshold tuning](#threshold-tuning)
+- [Performance audit](#performance-audit)
+- [Recommended camera settings](#recommended-ov2640-settings)
+- [Troubleshooting](#common-fixes)
+- [Architecture](docs/ARCHITECTURE.md) · [Operations](docs/OPERATIONS.md) ·
+  [Validation](docs/VALIDATION.md) · [TODO](TODO.md)
 
 Hardware
 --------
@@ -26,39 +39,110 @@ Hardware
 - USB-UART: FTDI FT232R on `/dev/ttyUSB0` in the verified setup
 - Framework: Arduino
 
-Setup and configuration
------------------------
-1. Edit local Wi-Fi credentials in `include/secrets.h`. This file is gitignored.
-2. Create/install the PC environment:
+Quick setup
+-----------
+Follow these steps for a clean Linux/macOS setup. The detector dependencies
+stay isolated in the project virtual environment `python/.venv`; do not install
+them into system Python. The model weights and Wi-Fi header are local files and
+are intentionally excluded from Git.
 
+1. Clone the project and enter its directory:
+
+       git clone https://github.com/joydip09/Peekaboo.git
+       cd Peekaboo
+
+   If you already have a checkout, just `cd` to its root. Create the local
+   asset directories (safe to repeat):
+
+       mkdir -p include models
+
+2. Create your local firmware credentials header:
+
+       nano include/secrets.h
+
+   Add this template, replacing every placeholder with your own credentials:
+
+       #pragma once
+       #define WIFI_SSID "your-2.4GHz-network"
+       #define WIFI_PASSWORD "replace-with-your-wifi-password"
+       #define WIFI_AP_PASSWORD "replace-with-an-8-character-or-longer-password"
+
+   `WIFI_SSID` and `WIFI_PASSWORD` are for the 2.4 GHz Wi-Fi network. The
+   firmware uses `WIFI_AP_PASSWORD` if it cannot join that network. Keep the
+   real values only in this ignored file; never paste credentials into Git,
+   issues, or documentation.
+
+3. Create and populate the isolated Python environment:
+
+       python3 --version
        python3 -m venv python/.venv
-       python/.venv/bin/pip install -r python/requirements.txt
+       python/.venv/bin/python -m pip install --upgrade pip
+       python/.venv/bin/python -m pip install -r python/requirements.txt
 
-3. The default PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
-   Ultralytics for optional custom smoking models.
+   Python 3.12 is the verified version. These are the standard CPU packages;
+   the optional NVIDIA/CUDA profile is described in
+   [CUDA installation and benchmark](#cuda-installation-and-benchmark).
 
-   > **Discontinued setup note:** Earlier releases used Ultralytics YOLO Nano
-   > for cup detection and downloaded `yolo11n.pt`. The cup detector and its
-   > model are no longer part of the current runtime.
-4. For the verified RTX 4050/CUDA 13.2 setup, install the optional CUDA
-   profile into this virtual environment:
+4. Download the models into the `models/` directory. The configured YuNet face
+   backend and smoking model expect these exact filenames:
 
-       python/.venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu
-       python/.venv/bin/pip install -r python/requirements-cuda.txt
+       curl --fail --location \
+         --output models/face_detection_yunet_2023mar.onnx \
+         "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx?download=true"
+       curl --fail --location \
+         --output models/best.onnx \
+         "https://raw.githubusercontent.com/alihassanml/Smoking-detection-yolo11/main/best.onnx"
 
-   This keeps `requirements.txt` CPU-only for other machines. Do not install
-   CUDA system-wide; the GPU wheels include the Python environment runtime.
-5. To run Python tests and lint locally, install the lightweight development
-   tools and use the same commands as CI:
+   These are third-party model files, not project source. Check their licenses
+   and validate the smoking model for your camera and environment. The
+   `models/` directory is gitignored. If you use different filenames, update
+   `models.yunet_model` or `models.smoking_model` in `config.yaml`; use
+   `face_backend: haar` if you do not want YuNet.
 
-       python/.venv/bin/pip install -r python/requirements-test.txt
-       PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-           python/.venv/bin/python -m pytest -q python/tests
-       python/.venv/bin/ruff check python
+5. Install PlatformIO Core or the VS Code PlatformIO extension if you need to
+   build and flash the camera. From the project root:
 
-   Compile firmware with `pio run -e esp32cam`. Run a synthetic CPU pipeline
-   stress pass with
-   `python/.venv/bin/python python/stress_test.py --frames 20000`.
+       pio run -e esp32cam
+       pio run -e esp32cam -t upload
+       pio device monitor -p /dev/ttyUSB0 -b 115200
+
+   The serial output gives the camera IP and stream URL. If your serial port
+   differs, update `upload_port` in `platformio.ini`.
+
+6. Launch the browser control panel using the isolated interpreter:
+
+       python/.venv/bin/python python/control_panel.py
+
+   In the page, enter `http://<camera-ip>/stream`, save the configuration, and
+   choose **Save and start**. The first run may take a little time while the
+   model initializes. For a face-only test, select `face`; smoking mode uses
+   the configured smoking model.
+
+> **Discontinued setup note:** Earlier releases downloaded `yolo11n.pt` for
+> cup detection. The cup detector and its model are no longer part of the
+> current runtime.
+
+Optional Python profiles
+------------------------
+Keep these optional packages in `python/.venv` too.
+
+For development tests and linting:
+
+    python/.venv/bin/python -m pip install -r python/requirements-test.txt
+    env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+      python/.venv/bin/python -m pytest -q python/tests
+    python/.venv/bin/ruff check python
+
+Run a synthetic CPU stress pass with:
+
+    python/.venv/bin/python python/stress_test.py --frames 20000
+
+For the verified Linux RTX 4050/CUDA 13.2 profile, install these after the
+standard CPU packages. This replaces the CPU inference wheels only inside the
+virtual environment; do not install CUDA packages system-wide:
+
+    python/.venv/bin/python -m pip uninstall -y onnxruntime onnxruntime-gpu
+    python/.venv/bin/python -m pip install -r python/requirements-cuda.txt
 
 Flash the ESP32-CAM
 -------------------

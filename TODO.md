@@ -140,20 +140,21 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 
 ### Detection Visualization
 
-- [ ] Improve face bounding-box visualization.
+- [x] Improve face bounding-box visualization.
 - [x] Display stable face IDs.
 - [x] Display cigarette/smoke detection results.
 - [x] Distinguish detection confidence from smoking classification.
 - [x] Improve ROI visualization.
-- [ ] Highlight the currently selected target.
-- [ ] Improve the overall preview layout.
+- [x] Highlight the currently selected target.
+- [x] Improve the overall preview layout.
 
 ### Control Interface
 
 - [x] Improve camera control responsiveness.
-- [ ] Prevent HTTP requests from blocking the detection loop.
-- [ ] Organize camera controls and detection controls.
-- [ ] Add easy model/configuration selection.
+- [x] Prevent HTTP requests from blocking the detection loop.
+- [x] Organize camera controls and detection controls.
+- [ ] Add an in-preview model/configuration picker; startup selection remains
+      via YAML/CLI.
 - [x] Allow detection features to be enabled or disabled independently.
 - [x] Display system status and connection state.
 - [x] Display processing performance statistics.
@@ -163,8 +164,8 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 - [x] Improve snapshot management.
 - [x] Save smoking detection events with timestamps.
 - [x] Store relevant detection confidence and evidence.
-- [ ] Implement basic event history.
-- [ ] Allow reviewing saved detection events.
+- [x] Implement basic event history.
+- [x] Allow reviewing saved detection events.
 
 ---
 
@@ -174,32 +175,36 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 
 ### Testing
 
-- [ ] Test MJPEG parsing and reconnection.
-- [ ] Test face tracking with multiple moving faces.
+- [x] Test MJPEG parsing and reconnection with synthetic JPEG/response cases.
+- [x] Test face ID continuity through crossing synthetic tracks.
+- [x] Test smoking-state transitions with synthetic evidence sequences.
+- [x] Test configuration validation and transient detector failure recovery.
 - [ ] Test smoking detection under different lighting conditions.
 - [ ] Test detection at different distances.
 - [ ] Test talking, eating, and other potential false-positive scenarios.
-- [ ] Test temporary occlusion.
-- [ ] Test long-running operation.
-- [ ] Test recovery after network interruption.
-- [ ] Introduce automated tests using pytest.
+- [x] Test temporary occlusion with synthetic missed-frame sequences.
+- [x] Run a 20,000-frame synthetic CPU pipeline stress test.
+- [x] Test stream recovery after a simulated connection interruption.
+- [x] Introduce automated tests using pytest.
+- [ ] Validate the physical camera through a long-duration soak/network interruption.
 
 ### Benchmarking
 
 - [x] Establish a baseline before optimization.
 - [x] Compare FPS before and after each major change.
 - [x] Compare end-to-end latency.
-- [ ] Compare CPU and GPU utilization.
+- [x] Compare CPU and GPU utilization on the RTX 4050.
 - [ ] Compare smoking detection precision and recall.
 - [ ] Compare false-positive and false-negative rates.
-- [ ] Document the best-performing configuration.
+- [x] Document the highest-throughput measured configuration and its accuracy caveat.
 
 ### Final Reliability
 
-- [ ] Fix remaining memory leaks or resource-management issues.
+- [x] Close active MJPEG responses during shutdown and verify bounded synthetic state.
 - [x] Improve exception handling.
 - [x] Ensure clean shutdown of threads and camera connections.
-- [ ] Verify stable operation over extended sessions.
+- [x] Verify bounded state over a 20,000-frame synthetic run.
+- [ ] Verify stable operation over an extended physical-camera session.
 - [x] Update README with verified performance results.
 - [x] Document installation and configuration.
 

@@ -78,9 +78,14 @@ python/detectors.py             Haar/YuNet face and Ultralytics cup detection
 python/tracking.py              Kalman face tracks and interactive ROI tracker
 python/smoking_detector.py      smoking ROI, cue model, fallback, state machine
 python/config.py                typed YAML loading and safe defaults
-python/rendering.py             boxes, crosshairs, ROI and warning overlay
+python/rendering.py             detection labels, status, selection and ROI overlays
+python/event_history.py         bounded recent view and JSONL smoking event log
 python/evaluation.py            labelled box matching and metrics
 python/requirements-cuda.txt   optional CUDA 13.2 Python environment profile
+python/requirements-test.txt   lightweight pytest and Ruff dependencies
+python/stress_test.py          bounded synthetic CPU pipeline stress runner
+ruff.toml                      Python lint rules used locally and in CI
+.github/workflows/ci.yml       pytest, Ruff, and PlatformIO compile jobs
 python/tests/                   unit tests for stream, detection, tracking, state
 models/                         local model files; ignored by Git
 snapshots/                      generated JPEGs; ignored by Git
@@ -196,12 +201,18 @@ warning and the existing OpenCV fallback is used.
 
 ## Rendering and controls
 
-`rendering.py` has no detector ownership. It draws detections, target offsets,
-ROI status, and the red `QUIT SMOKING` banner. `ControlPanel` remains in
+`rendering.py` has no detector ownership. It draws confidence-labelled
+detections, selected-target highlights, ROI status, the smoking state badge,
+and system/performance status. Smoking state transitions are appended to
+`smoking_events.jsonl` by `event_history.py`; the preview keeps only a bounded
+tail in memory. Torch HTTP control is sent by a latest-value background worker
+so slow responses do not block frame processing. `ControlPanel` remains in
 `detection_pipeline.py` because it owns runtime settings and callbacks.
 
 Keyboard controls:
 
+- `t`: cycle the selected target
+- `h`: toggle recent smoking event history
 - `s`: enable/disable smoking evaluation
 - `p`: pause/resume smoking evaluation
 - `z`: reset smoking state

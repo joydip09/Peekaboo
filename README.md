@@ -40,6 +40,17 @@ Setup and configuration
 
    This keeps `requirements.txt` CPU-only for other machines. Do not install
    CUDA system-wide; the GPU wheels include the Python environment runtime.
+5. To run Python tests and lint locally, install the lightweight development
+   tools and use the same commands as CI:
+
+       python/.venv/bin/pip install -r python/requirements-test.txt
+       PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+           python/.venv/bin/python -m pytest -q python/tests
+       python/.venv/bin/ruff check python
+
+   Compile firmware with `pio run -e esp32cam`. Run a synthetic CPU pipeline
+   stress pass with
+   `python/.venv/bin/python python/stress_test.py --frames 20000`.
 
 Flash the ESP32-CAM
 -------------------
@@ -239,6 +250,32 @@ labelled-data accuracy or live-camera latency claim is made. The application's
 default cup detector also resolved to `cuda:0`, and the smoking ONNX path
 reported `CUDAExecutionProvider`.
 
+#### Phase 5 recorded-frame validation
+
+A final sustained comparison used one local 640x480 JPEG, the smoking
+`best.onnx` model, confidence 0.55, 10 warm-ups, and a five-second timed loop
+per backend through the same Ultralytics `predict()` path. The ONNX session
+reported `CPUExecutionProvider` for CPU and
+`CUDAExecutionProvider` (with CPU fallback available) for CUDA.
+
+| Backend | Mean / p95 latency | Throughput | Process CPU load | GPU utilization |
+|---|---:|---:|---:|---:|
+| CPU | 36.95 / 50.10 ms | 27.06 FPS | 826.1% | 0% sampled |
+| CUDA | 4.19 / 4.90 ms | 238.37 FPS | 102.5% | 55.1% mean, 63% max |
+
+CPU load is process CPU time as a percentage of one logical core. NVML sampled
+device-wide memory at 100 ms: the CUDA run peaked at 640.5 MiB from a 382.6 MiB
+pre-run baseline (about 257.9 MiB increase). The GPU is shared, so this is not
+an isolated per-process allocation measurement. This recorded-frame benchmark
+includes preprocessing and postprocessing and is not directly comparable to
+the earlier raw 640x640 tensor benchmark. It measures latency, not accuracy.
+
+The 20,000-frame synthetic CPU stress run processed two stable face tracks with
+the OpenCV smoking fallback at 2,868.89 FPS. Traced Python heap was 0.18 MiB at
+the midpoint and end (0.30 MiB peak); process RSS peaked at 303.27 MiB including
+runtime/import overhead. This checks bounded software state, not live-camera
+soak behavior or smoking accuracy.
+
 For labelled evaluation, `python/evaluation.py` provides frame-aligned
 precision, recall, true/false-positive counts, false negatives, and false
 positives per frame. It requires annotated boxes; no accuracy is inferred from
@@ -257,7 +294,8 @@ PyTorch and ONNX formats. See:
 
 Controls
 --------
-The `Peekaboo controls` window provides:
+The preview uses separate `Detection controls` and `Camera controls` windows.
+Detection settings include:
 
 - Mode: face, cup, both, or smoking
 - Confidence: live YOLO and smoking-model threshold; the default is 0.50
@@ -266,14 +304,22 @@ The `Peekaboo controls` window provides:
 - Smoking enabled / paused toggles
 - Smoking hits and cooldown trackbars for debounce sensitivity
 - Reset smoking flag and Snapshot on Quit toggles
-- Torch: sends `/torch?level=0..100` to the ESP32 flash LED on GPIO4
+
+The camera window contains the torch slider. HTTP torch changes are sent by a
+bounded background worker, so a slow camera response does not stall inference.
+Model paths and the face backend are chosen through `config.yaml` or CLI
+overrides and are shown in the preview status line.
 
 When the debounced smoking flag becomes true, the live frame receives a
-prominent red `QUIT SMOKING` banner. With Snapshot on Quit enabled, one JPEG is
-saved on each false-to-true transition. Manual snapshots remain available.
+red `SMOKING FLAG ACTIVE` badge. Face/object labels show stable IDs and detector
+confidence separately from the smoking evidence score in the status panel.
+With Snapshot on Quit enabled, one uniquely named JPEG is saved on each
+false-to-true transition. Manual snapshots remain available.
 
 Preview keys:
 
+- `t`: cycle the selected face/object/ROI target; the selected box is highlighted
+- `h`: show/hide the latest smoking state-change events
 - `s`: enable/disable smoking detection
 - `p`: pause/resume smoking evaluation
 - `z`: reset the smoking flag/debounce state
@@ -288,6 +334,11 @@ Snapshots are written under `snapshots/` by default, at:
 
 The console prints the absolute path as `snapshot_saved=...`. Use
 `--snapshot-dir /absolute/path` to choose another location.
+Smoking flag start/clear transitions are appended to
+`smoking_events.jsonl` in that directory. Each record includes a UTC timestamp,
+face ID, evidence-channel scores, cue labels/confidences/boxes, and the snapshot
+path when one was saved. Press `h` in the preview to review the last five
+events, including events loaded from an earlier run.
 
 Threshold tuning
 ----------------

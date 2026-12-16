@@ -7,6 +7,8 @@ vision consumers can use the same decoded frames without opening a preview.
 from __future__ import annotations
 
 import argparse
+import logging
+import socket
 import threading
 import time
 from dataclasses import dataclass
@@ -16,6 +18,9 @@ from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,8 @@ class MjpegStream:
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
         self._stats_lock = threading.Lock()
+        self._response_lock = threading.Lock()
+        self._active_response = None
         self._decoded_frames = 0
         self._invalid_frames = 0
         self._reconnects = 0
@@ -142,9 +149,29 @@ class MjpegStream:
     def stop(self) -> None:
         self._stop_event.set()
         self._latest.wake()
-        if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
-            self._reader_thread.join(timeout=max(1.0, self.read_timeout + 0.5))
+        with self._response_lock:
+            response = self._active_response
+        if response is not None:
+            self._close_response(response)
+        reader_thread = self._reader_thread
+        if reader_thread is not None and reader_thread is not threading.current_thread():
+            join_timeout = max(1.0, min(self.read_timeout + 0.5, 5.0))
+            reader_thread.join(timeout=join_timeout)
+            if reader_thread.is_alive():
+                LOGGER.warning("MJPEG reader thread did not stop within %.1f seconds", join_timeout)
+                return
         self._reader_thread = None
+
+    @staticmethod
+    def _close_response(response) -> None:
+        try:
+            response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        except (AttributeError, OSError):
+            pass
+        try:
+            response.close()
+        except OSError as error:
+            LOGGER.warning("Could not close MJPEG response cleanly: %s", error)
 
     def read_latest(self, *, after_sequence: int = -1, timeout: float = 1.0) -> StreamFrame | None:
         """Read the newest frame, skipping any frames accumulated meanwhile."""
@@ -179,6 +206,8 @@ class MjpegStream:
             buffer = bytearray()
             try:
                 response = self._open()
+                with self._response_lock:
+                    self._active_response = response
                 while not self._stop_event.is_set():
                     chunk = response.read(8192)
                     if not chunk:
@@ -226,12 +255,16 @@ class MjpegStream:
                             sequence=self._sequence,
                         )
             except (OSError, URLError, TimeoutError, ConnectionError, ValueError):
-                with self._stats_lock:
-                    self._reconnects += 1
-                self._stop_event.wait(self.reconnect_delay)
+                if not self._stop_event.is_set():
+                    with self._stats_lock:
+                        self._reconnects += 1
+                    self._stop_event.wait(self.reconnect_delay)
             finally:
                 if response is not None:
-                    response.close()
+                    with self._response_lock:
+                        if self._active_response is response:
+                            self._active_response = None
+                    self._close_response(response)
 
     def frames(self) -> Iterator[np.ndarray]:
         """Yield only decoded BGR images for detector/tracker pipelines."""
@@ -246,7 +279,6 @@ def show_preview(stream: MjpegStream, window_name: str = "Peekaboo ESP32-CAM") -
     frame_count = 0
     fps = 0.0
     fps_started = time.monotonic()
-    last_frame_time = fps_started
     last_sequence = -1
 
     try:
@@ -277,7 +309,6 @@ def show_preview(stream: MjpegStream, window_name: str = "Peekaboo ESP32-CAM") -
                 cv2.LINE_AA,
             )
             cv2.imshow(window_name, preview)
-            last_frame_time = now
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):

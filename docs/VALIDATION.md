@@ -9,8 +9,10 @@ precision or recall.
 Run from the repository root:
 
 ```text
-PYTHONPATH=. python/.venv/bin/python -m unittest discover \
-    -s python/tests -p 'test_*.py'
+python/.venv/bin/pip install -r python/requirements-test.txt
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+    python/.venv/bin/python -m pytest -q python/tests
+python/.venv/bin/ruff check python
 
 python/.venv/bin/python -m py_compile \
     python/config.py \
@@ -21,12 +23,27 @@ python/.venv/bin/python -m py_compile \
     python/evaluation.py
 
 python/.venv/bin/pip check
+pio run -e esp32cam
+python/.venv/bin/python python/stress_test.py --frames 20000
 git diff --check
 ```
 
-The tests cover stream buffering, MJPEG-related behavior, face detection and
-tracking, multi-angle behavior, smoking-state transitions, overlays, config
-loading, detector intervals, and labelled evaluation helpers.
+CI runs the pytest suite, Ruff, and the ESP32-CAM PlatformIO compile. Optional
+local-model tests skip cleanly when ignored YuNet weights are unavailable. The
+tests cover split-JPEG parsing, invalid frames, reconnection, blocked-reader
+shutdown, crossing face IDs, smoking-state transitions, configuration
+validation, detector failure recovery, overlays, intervals, and evaluation
+helpers.
+The local model-equipped run passed all 55 tests; the model-free run passed 53
+and skipped the two optional YuNet asset tests.
+
+The bounded synthetic stress command feeds 20,000 320x240 frames through the
+CPU pipeline using two fixed face tracks and the OpenCV smoking fallback. The
+measured run completed in 6.971 seconds (2,868.89 FPS); traced Python heap was
+0.18 MiB at midpoint and end, with 0.30 MiB peak. Process RSS peaked at 303.27
+MiB including imported libraries. The test confirmed the face and smoking
+state stores stayed at two tracks. This is a software stress test, not a
+physical camera soak or accuracy result.
 
 ## Physical smoke/face test matrix
 
@@ -125,11 +142,37 @@ latency, FPS, process CPU time, and peak RSS. It excludes stream acquisition,
 rendering, and ground-truth accuracy. Cached smoking detections are rendered
 between intervals but count as evidence only on fresh inference frames.
 
+A Phase 5 recorded-frame comparison used one local 640x480 JPEG through the
+same Ultralytics `best.onnx` `predict()` path for CPU and CUDA, with confidence
+0.55, 10 warm-ups, and a five-second timed loop per backend:
+
+| Backend | Mean / p95 latency | Throughput | Process CPU load | GPU utilization |
+|---|---:|---:|---:|---:|
+| CPU | 36.95 / 50.10 ms | 27.06 FPS | 826.1% | 0% sampled |
+| CUDA | 4.19 / 4.90 ms | 238.37 FPS | 102.5% | 55.1% mean, 63% max |
+
+ONNX Runtime reported `CPUExecutionProvider` and
+`CUDAExecutionProvider` (with CPU fallback available), respectively. CPU load
+is process CPU time as a percentage of one logical core. NVML observed 640.5
+MiB device-wide memory in the CUDA run from a 382.6 MiB baseline; this shared
+device measurement is not process-isolated. The final predictor benchmark
+includes preprocessing and postprocessing and should not be compared directly
+to the earlier raw-tensor model benchmark.
+
 For CUDA, verify the session's active execution provider instead of relying on
 the provider list: ONNX Runtime may fall back to CPU when CUDA libraries fail
-to load. On the current RTX 4050 environment, CUDA initialization fails due to
-missing CUDA 13/cuDNN 9 libraries, so GPU utilization and memory are not
-reported as benchmark results.
+to load. The Phase 4 live preview smoke test loaded `models/best.onnx` and
+reported `CUDAExecutionProvider`. Its first processed 640x480 frame took about
+3.72 seconds including model/runtime startup; this is a cold-start observation,
+not a steady-state latency benchmark. GPU utilization and memory were not
+sampled for that run.
+
+The preview loop was exercised against the configured ESP32 stream with YuNet
+and the smoking ONNX model. It rendered a live face track and status overlays;
+the sampled scene did not produce a smoking flag, so no positive event/snapshot
+transition was observed. HighGUI calls were stubbed to make the one-frame
+integration run non-interactive; manual visual review of the windows remains
+necessary.
 
 ## Evidence and interpretation
 

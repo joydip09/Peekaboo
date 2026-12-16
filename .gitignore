@@ -2,6 +2,7 @@
 include/secrets.h
 python/.venv/
 __pycache__/
+*.pyc
 *.pt
 *.onnx
 models/*

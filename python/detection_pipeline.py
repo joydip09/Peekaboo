@@ -8,7 +8,10 @@ their own modules.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+from queue import Empty, Full, Queue
 import time
+import threading
 import warnings
 from dataclasses import dataclass
 from enum import Enum
@@ -26,14 +29,26 @@ try:
     from .detectors import CupDetector, FaceDetector
     from .peekaboo_stream import MjpegStream
     from .config import load_config
-    from .rendering import draw_detections, draw_quit_smoking_overlay, draw_roi
+    from .event_history import SmokingEventHistory
+    from .rendering import (
+        draw_detections,
+        draw_quit_smoking_overlay,
+        draw_roi,
+        draw_status_panel,
+    )
     from .tracking import FaceTrackManager, RoiTracker
 except ImportError:  # Allow: python python/detection_pipeline.py
     from detection_types import Detection, TrackingStatus as TrackingStatus
     from detectors import CupDetector, FaceDetector
     from peekaboo_stream import MjpegStream
     from config import load_config
-    from rendering import draw_detections, draw_quit_smoking_overlay, draw_roi
+    from event_history import SmokingEventHistory
+    from rendering import (
+        draw_detections,
+        draw_quit_smoking_overlay,
+        draw_roi,
+        draw_status_panel,
+    )
     from tracking import FaceTrackManager, RoiTracker
 
 
@@ -111,6 +126,51 @@ def http_torch_callback(stream_url: str) -> Callable[[int], None]:
             print(f"torch_control_error={error}", flush=True)
 
     return send
+
+
+class CameraControlWorker:
+    """Keep camera HTTP controls off the time-sensitive preview thread."""
+
+    def __init__(self, callback: Callable[[int], None]) -> None:
+        self._callback = callback
+        self._pending: Queue[int] = Queue(maxsize=1)
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="peekaboo-camera-control", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, value: int) -> None:
+        if self._stopping.is_set():
+            return
+        try:
+            self._pending.put_nowait(int(value))
+        except Full:
+            try:
+                self._pending.get_nowait()
+            except Empty:
+                pass
+            try:
+                self._pending.put_nowait(int(value))
+            except Full:
+                print("camera_control_error=unable to queue latest torch level", flush=True)
+
+    def _run(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                value = self._pending.get(timeout=0.1)
+            except Empty:
+                continue
+            try:
+                self._callback(value)
+            except Exception as error:
+                print(f"camera_control_error={error}", flush=True)
+
+    def close(self) -> None:
+        self._stopping.set()
+        self._thread.join(timeout=2.5)
+        if self._thread.is_alive():
+            print("camera_control_error=worker did not stop before timeout", flush=True)
 
 
 def relative_offset(
@@ -284,12 +344,14 @@ class DetectionPipeline:
 class ControlPanel:
     """OpenCV trackbar panel for runtime vision and camera controls."""
 
-    WINDOW = "Peekaboo controls"
+    WINDOW = "Detection controls"
+    CAMERA_WINDOW = "Camera controls"
 
     def __init__(self, state: ControlState) -> None:
         self.state = state
         self._last_torch = state.torch_level
         cv2.namedWindow(self.WINDOW, cv2.WINDOW_NORMAL)
+        cv2.namedWindow(self.CAMERA_WINDOW, cv2.WINDOW_NORMAL)
         cv2.createTrackbar("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW, list(Mode).index(state.mode), len(Mode) - 1, lambda _: None)
         cv2.createTrackbar("Confidence %", self.WINDOW, int(state.confidence * 100), 99, lambda _: None)
         cv2.createTrackbar("Overlays 0/1", self.WINDOW, int(state.overlays), 1, lambda _: None)
@@ -300,12 +362,12 @@ class ControlPanel:
         cv2.createTrackbar("Smoking cooldown", self.WINDOW, state.smoking_clear_frames, 60, lambda _: None)
         cv2.createTrackbar("Reset smoking flag", self.WINDOW, 0, 1, lambda _: None)
         cv2.createTrackbar("Snapshot on Quit 0/1", self.WINDOW, int(state.snapshot_on_quit_smoking), 1, lambda _: None)
-        cv2.createTrackbar("Torch %", self.WINDOW, state.torch_level, 100, lambda _: None)
+        cv2.createTrackbar("Torch %", self.CAMERA_WINDOW, state.torch_level, 100, lambda _: None)
 
     def read(self) -> ControlState:
         mode_index = cv2.getTrackbarPos("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW)
         confidence = max(0.01, cv2.getTrackbarPos("Confidence %", self.WINDOW) / 100.0)
-        torch_level = cv2.getTrackbarPos("Torch %", self.WINDOW)
+        torch_level = cv2.getTrackbarPos("Torch %", self.CAMERA_WINDOW)
         self.state.mode = list(Mode)[min(mode_index, len(Mode) - 1)]
         self.state.confidence = confidence
         self.state.overlays = bool(cv2.getTrackbarPos("Overlays 0/1", self.WINDOW))
@@ -332,6 +394,7 @@ class ControlPanel:
 
     def close(self) -> None:
         cv2.destroyWindow(self.WINDOW)
+        cv2.destroyWindow(self.CAMERA_WINDOW)
 
 
 
@@ -343,10 +406,12 @@ def run_preview(
 ) -> None:
     """Run the preview and control panel with runtime-adjustable settings."""
 
-    window = "Peekaboo | r:select ROI x:clear q/ESC:quit"
+    window = "Peekaboo | t:target h:history r:select ROI x:clear q/ESC:quit"
     state = ControlState(mode=mode, confidence=pipeline.cup_confidence)
     controls = ControlPanel(state)
     roi = RoiTracker()
+    history = SmokingEventHistory(snapshot_dir / "smoking_events.jsonl")
+    history_visible = False
     last_report = 0.0
     frame_count = 0
     fps_started = time.monotonic()
@@ -357,12 +422,38 @@ def run_preview(
     last_sequence = -1
     last_processing_ms = 0.0
     previous_quit_flag = False
+    smoking_flags: dict[int, bool] = {}
+    selected_target: tuple[str, int | str | None] | None = None
+    existing_snapshots = sorted(snapshot_dir.glob("snapshot_*.jpg"))
+    snapshot_count = len(existing_snapshots)
+    last_snapshot = (
+        str(existing_snapshots[-1].resolve()) if existing_snapshots else None
+    )
 
     try:
         stream.start()
         while True:
-            packet = stream.read_latest(after_sequence=last_sequence, timeout=1.0)
+            packet = stream.read_latest(after_sequence=last_sequence, timeout=0.1)
             if packet is None:
+                state = controls.read()
+                stats = stream.stats
+                waiting = np.zeros((360, 640, 3), dtype=np.uint8)
+                draw_status_panel(
+                    waiting,
+                    [
+                        f"CAMERA WAITING | {stats.reconnects} reconnects",
+                        f"Invalid frames: {stats.invalid_frames} | dropped: {stats.dropped_frames}",
+                        f"Mode: {state.mode.value} | torch: {state.torch_level}%",
+                    ],
+                    accent=(0, 165, 255),
+                    history_lines=_event_history_lines(history) if history_visible else (),
+                )
+                cv2.imshow(window, waiting)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("h"):
+                    history_visible = not history_visible
                 continue
             last_sequence = packet.sequence
             processing_start = time.monotonic()
@@ -381,26 +472,58 @@ def run_preview(
             detections = pipeline.track(packet.image, state.mode)
             smoking_result = pipeline.last_smoking_result if state.mode == Mode.SMOKING else None
             smoking_flag = bool(smoking_result and smoking_result.smoking_flag)
+            state_changes = []
+            if smoking_result is not None:
+                for smoking_state in smoking_result.states:
+                    was_smoking = smoking_flags.get(smoking_state.face_id, False)
+                    if was_smoking != smoking_state.smoking_flag:
+                        state_changes.append((smoking_state, was_smoking))
+                    smoking_flags[smoking_state.face_id] = smoking_state.smoking_flag
+                active_face_ids = {item.face_id for item in smoking_result.states}
+                smoking_flags = {
+                    face_id: value
+                    for face_id, value in smoking_flags.items()
+                    if face_id in active_face_ids
+                }
             if state.mode != Mode.SMOKING:
                 previous_quit_flag = False
             roi_bbox, roi_status = roi.update(packet.image)
 
-            targets: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
-            if state.overlays:
-                targets.extend(draw_detections(frame, detections))
-                roi_target = draw_roi(frame, roi_bbox, roi_status, roi.tracker_id)
-                if roi_target is not None:
-                    targets.append(roi_target)
-            else:
-                height, width = frame.shape[:2]
-                for detection in detections:
-                    targets.append((detection.label, detection.center, relative_offset((width, height), detection.center)))
-                if roi_bbox is not None:
-                    x, y, box_width, box_height = roi_bbox
-                    center = (x + box_width // 2, y + box_height // 2)
-                    targets.append((roi.tracker_id, center, relative_offset((width, height), center)))
+            height, width = frame.shape[:2]
+            target_points: dict[
+                tuple[str, int | str | None],
+                tuple[str, tuple[int, int], tuple[int, int]],
+            ] = {}
+            for detection in detections:
+                center = detection.center
+                key = (detection.label, detection.track_id)
+                target_points[key] = (
+                    detection.label,
+                    center,
+                    relative_offset((width, height), center),
+                )
+            roi_key = ("roi", roi.tracker_id)
+            if roi_bbox is not None:
+                x, y, box_width, box_height = roi_bbox
+                center = (x + box_width // 2, y + box_height // 2)
+                target_points[roi_key] = (
+                    roi.tracker_id,
+                    center,
+                    relative_offset((width, height), center),
+                )
+            target_keys = list(target_points)
+            if selected_target not in target_points:
+                selected_target = target_keys[0] if target_keys else None
 
-            draw_quit_smoking_overlay(frame, smoking_flag)
+            if state.overlays:
+                draw_detections(frame, detections, selected_target)
+                draw_roi(
+                    frame,
+                    roi_bbox,
+                    roi_status,
+                    roi.tracker_id,
+                    selected=selected_target == roi_key,
+                )
 
             now = time.monotonic()
             frame_count += 1
@@ -416,25 +539,70 @@ def run_preview(
                 capture_fps = (stats.decoded_frames - last_decoded_frames) / stats_elapsed
                 last_decoded_frames = stats.decoded_frames
                 last_stats_time = now
-            cv2.putText(
+            age_ms = max(0.0, now - packet.captured_at) * 1000.0
+            smoking_model_name = (
+                Path(pipeline.smoking_model).name
+                if pipeline.smoking_model else "OpenCV fallback"
+            )
+            status_lines = [
+                f"MODE {state.mode.value.upper()} | FACE {pipeline.face_detector.backend.upper()} "
+                f"| SMOKE {smoking_model_name}",
+                f"STREAM ONLINE | age {age_ms:.0f}ms | reconnects {stats.reconnects}",
+                f"Capture {capture_fps:.1f} FPS | processing {fps:.1f} FPS | {last_processing_ms:.1f} ms",
+                f"Dropped {stats.dropped_frames} | invalid {stats.invalid_frames} | confidence {state.confidence:.2f}",
+            ]
+            if state.mode == Mode.SMOKING:
+                smoking_status = (
+                    "PAUSED" if state.smoking_paused
+                    else "OFF" if not state.smoking_enabled
+                    else "FLAG ACTIVE" if smoking_flag
+                    else "MONITORING"
+                )
+                face_count = (
+                    len(smoking_result.face_tracks)
+                    if smoking_result is not None
+                    else sum(item.label == "face" for item in detections)
+                )
+                status_lines.append(f"SMOKING {smoking_status} | faces {face_count}")
+                if smoking_result is not None:
+                    confidence_by_face = {
+                        item.track_id: item.confidence for item in smoking_result.face_tracks
+                    }
+                    for item in smoking_result.states[:2]:
+                        status_lines.append(
+                            f"Face {item.face_id}: flag={'YES' if item.smoking_flag else 'no'} "
+                            f"hits={item.hits} det={confidence_by_face.get(item.face_id, 0.0):.2f} "
+                            f"evidence={item.evidence_score:.2f} total={item.accumulated_score:.2f}"
+                        )
+            selected_label = (
+                target_points[selected_target][0]
+                if selected_target in target_points else "none"
+            )
+            status_lines.append(
+                f"Target {selected_label} "
+                f"| snapshots {snapshot_count} "
+                f"| last {Path(last_snapshot).name if last_snapshot else 'none'}"
+            )
+            accent = (
+                (0, 0, 220) if smoking_flag
+                else (0, 165, 255) if state.smoking_paused or not state.smoking_enabled
+                else (0, 200, 0)
+            )
+            draw_quit_smoking_overlay(frame, smoking_flag)
+            draw_status_panel(
                 frame,
-                f"mode: {state.mode.value} conf: {state.confidence:.2f} "
-                f"cap: {capture_fps:.1f} proc: {fps:.1f} "
-                f"age: {(now - packet.captured_at) * 1000:.0f}ms drop: {stats.dropped_frames}",
-                (12, 28),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                (0, 255, 255),
-                2,
-                cv2.LINE_AA,
+                status_lines,
+                accent=accent,
+                accent_line=4 if state.mode == Mode.SMOKING else 0,
+                history_lines=_event_history_lines(history) if history_visible else (),
             )
             cv2.imshow(window, frame)
 
-            if targets:
-                _, _, (dx, dy) = targets[0]
+            if selected_target in target_points:
+                _, _, (dx, dy) = target_points[selected_target]
                 send_target_offset(dx, dy)
             if now - last_report >= 1.0:
-                for label, center, offset in targets:
+                for label, center, offset in target_points.values():
                     print(
                         f"target={label} center=({center[0]},{center[1]}) "
                         f"relative_to_frame_center=({offset[0]},{offset[1]})",
@@ -443,7 +611,7 @@ def run_preview(
                 print(
                     f"performance capture_fps={capture_fps:.2f} "
                     f"processing_fps={fps:.2f} "
-                    f"frame_age_ms={(now - packet.captured_at) * 1000:.1f} "
+                    f"frame_age_ms={age_ms:.1f} "
                     f"processing_ms={last_processing_ms:.1f} "
                     f"dropped_frames={stats.dropped_frames} "
                     f"invalid_frames={stats.invalid_frames} "
@@ -453,13 +621,53 @@ def run_preview(
                 last_report = now
 
             quit_triggered = smoking_flag and not previous_quit_flag
+            snapshot_path = None
             if state.save_snapshot or (quit_triggered and state.snapshot_on_quit_smoking):
-                snapshot_dir.mkdir(parents=True, exist_ok=True)
-                filename = snapshot_dir / f"snapshot_{time.strftime('%Y%m%d_%H%M%S')}_{packet.sequence}.jpg"
-                if cv2.imwrite(str(filename), frame):
-                    print(f"snapshot_saved={filename.resolve()}", flush=True)
+                filename = None
+                try:
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
+                    filename = snapshot_dir / f"snapshot_{stamp}_{packet.sequence}.jpg"
+                    if cv2.imwrite(str(filename), frame):
+                        snapshot_path = str(filename.resolve())
+                        last_snapshot = snapshot_path
+                        snapshot_count += 1
+                        print(f"snapshot_saved={snapshot_path}", flush=True)
+                    else:
+                        print(f"snapshot_error=failed to write {filename}", flush=True)
+                except (OSError, cv2.error) as error:
+                    print(f"snapshot_error={error}", flush=True)
                 if state.save_snapshot:
                     controls.reset_snapshot_button()
+            for smoking_state, was_smoking in state_changes:
+                event_detections = [
+                    {
+                        "label": item.label,
+                        "confidence": item.confidence,
+                        "bbox": item.bbox,
+                        "evidence_type": item.evidence_type,
+                    }
+                    for item in smoking_result.detections
+                    if item.face_id == smoking_state.face_id
+                ]
+                history.append(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        "face_id": smoking_state.face_id,
+                        "smoking_flag": smoking_state.smoking_flag,
+                        "transition": "started" if smoking_state.smoking_flag else "cleared",
+                        "previous_flag": was_smoking,
+                        "hits": smoking_state.hits,
+                        "missed_frames": smoking_state.missed_frames,
+                        "evidence_score": smoking_state.evidence_score,
+                        "accumulated_score": smoking_state.accumulated_score,
+                        "object_score": smoking_state.object_score,
+                        "motion_score": smoking_state.motion_score,
+                        "behavior_score": smoking_state.behavior_score,
+                        "detections": event_detections,
+                        "snapshot": snapshot_path,
+                    }
+                )
             previous_quit_flag = smoking_flag
 
             key = cv2.waitKey(1) & 0xFF
@@ -480,6 +688,11 @@ def run_preview(
             elif key == ord("]"):
                 state.smoking_min_hits = min(10, state.smoking_min_hits + 1)
                 cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
+            elif key == ord("h"):
+                history_visible = not history_visible
+            elif key == ord("t") and target_keys:
+                current = target_keys.index(selected_target) if selected_target in target_keys else -1
+                selected_target = target_keys[(current + 1) % len(target_keys)]
             if key == ord("r"):
                 roi.select(packet.image, window)
             elif key == ord("x"):
@@ -488,6 +701,22 @@ def run_preview(
         stream.stop()
         controls.close()
         cv2.destroyAllWindows()
+
+
+def _event_history_lines(history: SmokingEventHistory) -> list[str]:
+    lines = []
+    for event in history.recent():
+        timestamp = str(event.get("timestamp", "unknown"))
+        clock = timestamp[11:19] if len(timestamp) >= 19 else timestamp
+        state = "FLAG" if event.get("smoking_flag") else "CLEAR"
+        score = event.get("accumulated_score", 0.0)
+        if not isinstance(score, (int, float)):
+            score = 0.0
+        lines.append(
+            f"{clock} face {event.get('face_id', '?')} {state} "
+            f"evidence {score:.2f}"
+        )
+    return lines
 
 
 def main() -> int:
@@ -522,7 +751,6 @@ def main() -> int:
         read_timeout=config.stream.read_timeout,
         reconnect_delay=config.stream.reconnect_delay,
     )
-    configure_torch_callback(http_torch_callback(url), enabled=True)
     pipeline = DetectionPipeline(
         cup_model=cup_model,
         cup_confidence=confidence,
@@ -534,7 +762,13 @@ def main() -> int:
         cup_detection_interval=config.cup_detection_interval,
         smoking_detection_interval=config.smoking_detection_interval,
     )
-    run_preview(stream, pipeline, mode, args.snapshot_dir)
+    camera_control = CameraControlWorker(http_torch_callback(url))
+    configure_torch_callback(camera_control.submit, enabled=True)
+    try:
+        run_preview(stream, pipeline, mode, args.snapshot_dir)
+    finally:
+        camera_control.close()
+        configure_torch_callback(None, enabled=False)
     return 0
 
 

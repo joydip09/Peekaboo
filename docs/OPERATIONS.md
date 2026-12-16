@@ -154,8 +154,18 @@ comparison alone is not an accuracy comparison.
 
 ## 8. Use and tune the preview
 
-The controls window exposes mode, confidence, overlays, snapshots, torch,
-smoking enable/pause, hit count, cooldown, smoking reset, and snapshot-on-flag.
+The preview opens separate `Detection controls` and `Camera controls` windows.
+Detection settings include mode, confidence, overlays, snapshots, smoking
+enable/pause, hit count, cooldown, reset, and snapshot-on-flag. Camera controls
+contains the torch slider; HTTP changes are queued on a bounded worker so a
+slow response cannot block inference. Model paths and the face backend remain
+selected through `config.yaml` or CLI overrides and are shown in the status
+line.
+
+Press `t` to cycle the selected detection/ROI target and `h` to toggle the
+latest smoking state-change history. The status panel reports stream state,
+capture/processing FPS, frame age, dropped/invalid frames, stable face IDs,
+detection confidence, and smoking evidence scores.
 
 Snapshots are saved under:
 
@@ -171,6 +181,12 @@ python/.venv/bin/python python/detection_pipeline.py \
     http://192.168.10.93/stream --mode smoking \
     --snapshot-dir /tmp/peekaboo-snapshots
 ```
+
+Smoking flag start/clear transitions are appended to
+`smoking_events.jsonl` in the snapshot directory. Each JSONL event includes a
+UTC timestamp, face ID, evidence scores, associated cue detections, and the
+snapshot path when one was saved. The `h` overlay displays the latest five
+events, including entries loaded from previous runs.
 
 Do not tune against one positive scene. Test negatives first: empty scene,
 hand movement, talking, eating, drinking, and unrelated objects. Then test

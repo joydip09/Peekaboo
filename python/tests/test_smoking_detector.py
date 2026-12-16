@@ -7,8 +7,8 @@ from python.smoking_detector import SmokingDetector, context_region
 
 
 class SmokingDetectorTests(unittest.TestCase):
-    def test_smoking_mode_is_available_without_removing_previous_modes(self):
-        self.assertEqual([mode.value for mode in Mode], ["face", "cup", "both", "smoking"])
+    def test_only_face_and_smoking_modes_are_available(self):
+        self.assertEqual([mode.value for mode in Mode], ["face", "smoking"])
 
     def test_context_region_is_clipped_and_includes_mouth_torso_zone(self):
         region = context_region((480, 640), (240, 160, 100, 100))

@@ -3,6 +3,12 @@
 This document explains the system as it exists in the repository. It is the
 technical map for contributors; `README.md` is the operator guide.
 
+> **Discontinued feature notice:** The current application has only `face` and
+> `smoking` modes. Cup detection/tracking, its model configuration, and the
+> `cup`/`both` runtime modes have been removed. Cup-specific sections below are
+> retained as historical documentation and are not descriptions of the current
+> implementation.
+
 ## System boundary
 
 Peekaboo has two deliberately separate halves:
@@ -43,7 +49,7 @@ DetectionPipeline.track(frame, mode)
     |       |
     |       +-- FaceTrackManager: Kalman prediction, association, smoothing
     |
-    +-- CupDetector.track() [cup/both modes]
+    +-- CupDetector.track() [DISCONTINUED historical branch]
     |       Ultralytics YOLO + ByteTrack persistence
     |
     +-- SmokingDetector.update() [smoking mode]
@@ -73,8 +79,9 @@ config.yaml                     central PC runtime configuration
 
 python/peekaboo_stream.py       MJPEG parser, decoder, reconnects, frame buffer
 python/detection_pipeline.py    mode orchestration, preview controls, runtime
+python/control_panel.py         localhost web launcher, config and runtime controls
 python/detection_types.py       shared detection records and box geometry
-python/detectors.py             Haar/YuNet face and Ultralytics cup detection
+python/detectors.py             Haar/YuNet face detection
 python/tracking.py              Kalman face tracks and interactive ROI tracker
 python/smoking_detector.py      smoking ROI, cue model, fallback, state machine
 python/config.py                typed YAML loading and safe defaults
@@ -156,7 +163,10 @@ A face ID is an application-level identity for the current scene. It is not a
 biometric identity and is not guaranteed to survive a long disappearance or a
 complete re-entry.
 
-### Cup detection
+### Cup detection (DISCONTINUED)
+
+> This section documents the former implementation only. `CupDetector` has
+> been removed from the current source tree.
 
 `CupDetector` lazily loads the configured Ultralytics model and restricts COCO
 inference to the cup class. `track()` uses persistent ByteTrack IDs. Cup
@@ -236,10 +246,15 @@ Precedence is:
 The YAML file currently controls:
 
 - `mode`;
-- `models.face_backend`, `yunet_model`, `cup_model`, `cup_confidence`,
-  `smoking_model`, `smoking_confidence`;
-- `intervals.face`, `intervals.cup`, `intervals.smoking`;
+- `models.face_backend`, `yunet_model`, `smoking_model`,
+  `smoking_confidence`;
+- `intervals.face`, `intervals.smoking`;
 - `stream.url`, connection timeout, read timeout, and reconnect delay.
+
+> **Discontinued historical configuration:** Older YAML files also had
+> `models.cup_model`, `models.cup_confidence`, and `intervals.cup`. These keys
+> are no longer active; the current parser accepts only `face` and `smoking`
+> modes.
 
 Intervals default to one. Increasing them is a performance trade-off: the
 tracker and smoking state continue, but new detector boxes arrive less often.
@@ -253,7 +268,8 @@ A detector failure is not supposed to kill the stream reader or preview:
 - Face inference failure produces no new face detections while tracking can
   continue. A YuNet runtime error switches the active backend to Haar and emits
   a warning.
-- Cup inference failure disables cup results for the running pipeline.
+- **Discontinued historical behavior:** Cup inference failure disabled cup
+  results for the former running pipeline.
 - Custom smoking-model inference failure disables that model with a warning
   and switches to the OpenCV fallback; a fallback failure disables cues for
   the running pipeline with a warning.

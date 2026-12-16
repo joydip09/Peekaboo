@@ -1,21 +1,16 @@
-mode: both
-
+mode: smoking
 models:
-  face_backend: haar
+  face_backend: yunet
   yunet_model: models/face_detection_yunet_2023mar.onnx
-  cup_model: yolo11n.pt
-  cup_confidence: 0.50
   smoking_model: models/best.onnx
   smoking_confidence: 0.55
-
 intervals:
-  # Run expensive detectors every N processed frames. Trackers run every frame.
   face: 1
-  cup: 1
   smoking: 1
-
+snapshots:
+  directory: snapshots
 stream:
   url: http://192.168.10.93/stream
-  connect_timeout: 5.0
-  read_timeout: 5.0
-  reconnect_delay: 1.0
+  connect_timeout: 5
+  read_timeout: 5
+  reconnect_delay: 1

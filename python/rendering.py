@@ -38,7 +38,6 @@ def draw_detections(
     targets = []
     colors = {
         "face": (255, 160, 0),
-        "cup": (0, 210, 0),
         "cigarette": (0, 165, 255),
         "cigar": (0, 165, 255),
         "smoke": (255, 220, 0),

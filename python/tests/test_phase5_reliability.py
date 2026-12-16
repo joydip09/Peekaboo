@@ -168,7 +168,9 @@ def test_smoking_state_raises_and_clears_flag():
     [
         ("mode: unknown\n", "mode"),
         ("models: []\n", "models"),
-        ("models:\n  cup_confidence: 1.1\n", "cup_confidence"),
+        ("models:\n  smoking_confidence: 1.1\n", "smoking_confidence"),
+        ("mode: cup\n", "mode"),
+        ("mode: both\n", "mode"),
         ("intervals:\n  face: 0\n", "intervals.face"),
         ("stream:\n  url: file:///tmp/camera\n", "stream.url"),
         ("stream:\n  read_timeout: 0\n", "stream.read_timeout"),

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import json
+import math
 from queue import Empty, Full, Queue
 import time
 import threading
@@ -16,6 +18,7 @@ import warnings
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+import sys
 from typing import Callable
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -26,7 +29,7 @@ import numpy as np
 
 try:
     from .detection_types import Detection, TrackingStatus as TrackingStatus
-    from .detectors import CupDetector, FaceDetector
+    from .detectors import FaceDetector
     from .peekaboo_stream import MjpegStream
     from .config import load_config
     from .event_history import SmokingEventHistory
@@ -39,7 +42,7 @@ try:
     from .tracking import FaceTrackManager, RoiTracker
 except ImportError:  # Allow: python python/detection_pipeline.py
     from detection_types import Detection, TrackingStatus as TrackingStatus
-    from detectors import CupDetector, FaceDetector
+    from detectors import FaceDetector
     from peekaboo_stream import MjpegStream
     from config import load_config
     from event_history import SmokingEventHistory
@@ -54,15 +57,13 @@ except ImportError:  # Allow: python python/detection_pipeline.py
 
 class Mode(str, Enum):
     FACE = "face"
-    CUP = "cup"
-    BOTH = "both"
     SMOKING = "smoking"
 
 
 @dataclass
 class ControlState:
-    mode: Mode = Mode.BOTH
-    confidence: float = 0.50
+    mode: Mode = Mode.SMOKING
+    smoking_confidence: float = 0.55
     overlays: bool = True
     torch_level: int = 0
     save_snapshot: bool = False
@@ -183,30 +184,23 @@ def relative_offset(
 
 
 class DetectionPipeline:
-    """Select face, cup, or both detectors without coupling to display code."""
+    """Run face tracking and face-context smoking detection."""
 
     def __init__(
         self,
         *,
         face_detector: FaceDetector | None = None,
-        cup_detector: CupDetector | None = None,
-        cup_model: str = "yolo11n.pt",
-        cup_confidence: float = 0.50,
         smoking_model: str | None = None,
         smoking_confidence: float = 0.55,
         face_backend: str = "haar",
         yunet_model: str | Path | None = None,
         face_detection_interval: int = 1,
-        cup_detection_interval: int = 1,
         smoking_detection_interval: int = 1,
     ) -> None:
         self.face_detector = face_detector or FaceDetector(
             backend=face_backend, yunet_model=yunet_model
         )
         self.face_tracker = FaceTrackManager()
-        self.cup_detector = cup_detector
-        self.cup_model = cup_model
-        self.cup_confidence = cup_confidence
         self.smoking_model = smoking_model
         self.smoking_confidence = smoking_confidence
         self.smoking_detector = None
@@ -216,26 +210,14 @@ class DetectionPipeline:
         self.smoking_min_hits = 5
         self.smoking_clear_frames = 20
         self.face_detection_interval = max(1, int(face_detection_interval))
-        self.cup_detection_interval = max(1, int(cup_detection_interval))
         self.smoking_detection_interval = max(1, int(smoking_detection_interval))
         self._frame_index = 0
         self._last_faces: list[Detection] | None = None
-        self._last_cups: list[Detection] | None = None
         self._face_failure_reported = False
-        self._cup_failure_reported = False
         self._smoking_failure_reported = False
 
-    def _get_cup_detector(self) -> CupDetector:
-        if self.cup_detector is None:
-            print(f"Loading cup detector: {self.cup_model}", flush=True)
-            self.cup_detector = CupDetector(self.cup_model, self.cup_confidence)
-        return self.cup_detector
-
-    def set_confidence(self, confidence: float) -> None:
-        self.cup_confidence = float(np.clip(confidence, 0.01, 0.99))
-        self.smoking_confidence = self.cup_confidence
-        if self.cup_detector is not None:
-            self.cup_detector.confidence = self.cup_confidence
+    def set_smoking_confidence(self, confidence: float) -> None:
+        self.smoking_confidence = float(np.clip(confidence, 0.01, 0.99))
         if self.smoking_detector is not None:
             self.smoking_detector.confidence = self.smoking_confidence
 
@@ -283,29 +265,14 @@ class DetectionPipeline:
         return list(self._last_faces)
 
     def detect(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
-        detections: list[Detection] = []
-        if mode in (Mode.FACE, Mode.BOTH):
-            detections.extend(self._tracked_faces(frame))
-        if mode in (Mode.CUP, Mode.BOTH):
-            detections.extend(self._get_cup_detector().detect(frame))
-        return detections
+        return self.track(frame, mode)
 
     def track(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
-        """Run detectors while preserving YOLO tracker IDs for cups."""
+        """Run face tracking and optional face-context smoking inference."""
         self._frame_index += 1
         detections: list[Detection] = []
-        if mode in (Mode.FACE, Mode.BOTH):
+        if mode == Mode.FACE:
             detections.extend(self._tracked_faces(frame))
-        if mode in (Mode.CUP, Mode.BOTH):
-            if self._last_cups is None or (self._frame_index - 1) % self.cup_detection_interval == 0:
-                try:
-                    self._last_cups = self._get_cup_detector().track(frame)
-                except Exception as error:
-                    if not self._cup_failure_reported:
-                        warnings.warn(f"Cup detector failed; cup detection disabled: {error}", RuntimeWarning)
-                        self._cup_failure_reported = True
-                    self._last_cups = []
-            detections.extend(self._last_cups)
         if mode == Mode.SMOKING:
             smoking = self._get_smoking_detector()
             faces = self._tracked_faces(frame)
@@ -352,8 +319,8 @@ class ControlPanel:
         self._last_torch = state.torch_level
         cv2.namedWindow(self.WINDOW, cv2.WINDOW_NORMAL)
         cv2.namedWindow(self.CAMERA_WINDOW, cv2.WINDOW_NORMAL)
-        cv2.createTrackbar("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW, list(Mode).index(state.mode), len(Mode) - 1, lambda _: None)
-        cv2.createTrackbar("Confidence %", self.WINDOW, int(state.confidence * 100), 99, lambda _: None)
+        cv2.createTrackbar("Mode 0=face 1=smoking", self.WINDOW, list(Mode).index(state.mode), len(Mode) - 1, lambda _: None)
+        cv2.createTrackbar("Smoking confidence %", self.WINDOW, int(state.smoking_confidence * 100), 99, lambda _: None)
         cv2.createTrackbar("Overlays 0/1", self.WINDOW, int(state.overlays), 1, lambda _: None)
         cv2.createTrackbar("Save snapshot", self.WINDOW, 0, 1, lambda _: None)
         cv2.createTrackbar("Smoking enabled 0/1", self.WINDOW, int(state.smoking_enabled), 1, lambda _: None)
@@ -364,12 +331,64 @@ class ControlPanel:
         cv2.createTrackbar("Snapshot on Quit 0/1", self.WINDOW, int(state.snapshot_on_quit_smoking), 1, lambda _: None)
         cv2.createTrackbar("Torch %", self.CAMERA_WINDOW, state.torch_level, 100, lambda _: None)
 
+    def apply_remote_command(self, command: dict[str, object]) -> None:
+        trackbars = {
+            "mode": ("Mode 0=face 1=smoking", self.WINDOW),
+            "smoking_confidence": ("Smoking confidence %", self.WINDOW),
+            "overlays": ("Overlays 0/1", self.WINDOW),
+            "save_snapshot": ("Save snapshot", self.WINDOW),
+            "smoking_enabled": ("Smoking enabled 0/1", self.WINDOW),
+            "smoking_paused": ("Pause smoking 0/1", self.WINDOW),
+            "smoking_min_hits": ("Smoking hits", self.WINDOW),
+            "smoking_clear_frames": ("Smoking cooldown", self.WINDOW),
+            "smoking_reset": ("Reset smoking flag", self.WINDOW),
+            "snapshot_on_quit_smoking": ("Snapshot on Quit 0/1", self.WINDOW),
+            "torch_level": ("Torch %", self.CAMERA_WINDOW),
+        }
+        unknown = set(command) - set(trackbars)
+        if unknown:
+            raise ValueError(f"Unknown live control(s): {', '.join(sorted(unknown))}")
+        for name, value in command.items():
+            if name == "mode":
+                if not isinstance(value, str):
+                    raise ValueError("mode must be a string")
+                try:
+                    position = list(Mode).index(Mode(value))
+                except ValueError as error:
+                    raise ValueError(f"Unsupported mode: {value}") from error
+            elif name == "smoking_confidence":
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError("smoking_confidence must be numeric")
+                confidence = float(value)
+                if not math.isfinite(confidence) or not 0.01 <= confidence <= 0.99:
+                    raise ValueError("smoking_confidence must be between 0.01 and 0.99")
+                position = round(confidence * 100)
+            elif name in {"overlays", "save_snapshot", "smoking_enabled", "smoking_paused",
+                          "smoking_reset", "snapshot_on_quit_smoking"}:
+                if type(value) is not bool:
+                    raise ValueError(f"{name} must be a boolean")
+                position = int(value)
+            elif name in {"smoking_min_hits", "smoking_clear_frames", "torch_level"}:
+                if type(value) is not int:
+                    raise ValueError(f"{name} must be an integer")
+                maximum = 60 if name == "smoking_clear_frames" else 100 if name == "torch_level" else 10
+                minimum = 0 if name == "torch_level" else 1
+                if not minimum <= value <= maximum:
+                    raise ValueError(f"{name} must be between {minimum} and {maximum}")
+                position = value
+            else:
+                raise ValueError(f"Unsupported live control: {name}")
+            trackbar, window = trackbars[name]
+            cv2.setTrackbarPos(trackbar, window, position)
+
     def read(self) -> ControlState:
-        mode_index = cv2.getTrackbarPos("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW)
-        confidence = max(0.01, cv2.getTrackbarPos("Confidence %", self.WINDOW) / 100.0)
+        mode_index = cv2.getTrackbarPos("Mode 0=face 1=smoking", self.WINDOW)
+        smoking_confidence = max(
+            0.01, cv2.getTrackbarPos("Smoking confidence %", self.WINDOW) / 100.0
+        )
         torch_level = cv2.getTrackbarPos("Torch %", self.CAMERA_WINDOW)
         self.state.mode = list(Mode)[min(mode_index, len(Mode) - 1)]
-        self.state.confidence = confidence
+        self.state.smoking_confidence = smoking_confidence
         self.state.overlays = bool(cv2.getTrackbarPos("Overlays 0/1", self.WINDOW))
         self.state.save_snapshot = bool(cv2.getTrackbarPos("Save snapshot", self.WINDOW))
         self.state.smoking_enabled = bool(cv2.getTrackbarPos("Smoking enabled 0/1", self.WINDOW))
@@ -401,13 +420,14 @@ class ControlPanel:
 def run_preview(
     stream: MjpegStream,
     pipeline: DetectionPipeline,
-    mode: Mode = Mode.BOTH,
+    mode: Mode = Mode.SMOKING,
     snapshot_dir: Path = Path("snapshots"),
+    remote_commands: Queue[dict[str, object]] | None = None,
 ) -> None:
     """Run the preview and control panel with runtime-adjustable settings."""
 
     window = "Peekaboo | t:target h:history r:select ROI x:clear q/ESC:quit"
-    state = ControlState(mode=mode, confidence=pipeline.cup_confidence)
+    state = ControlState(mode=mode, smoking_confidence=pipeline.smoking_confidence)
     controls = ControlPanel(state)
     roi = RoiTracker()
     history = SmokingEventHistory(snapshot_dir / "smoking_events.jsonl")
@@ -435,6 +455,7 @@ def run_preview(
         while True:
             packet = stream.read_latest(after_sequence=last_sequence, timeout=0.1)
             if packet is None:
+                _apply_remote_commands(controls, remote_commands)
                 state = controls.read()
                 stats = stream.stats
                 waiting = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -457,8 +478,9 @@ def run_preview(
                 continue
             last_sequence = packet.sequence
             processing_start = time.monotonic()
+            _apply_remote_commands(controls, remote_commands)
             state = controls.read()
-            pipeline.set_confidence(state.confidence)
+            pipeline.set_smoking_confidence(state.smoking_confidence)
             pipeline.configure_smoking(
                 enabled=state.smoking_enabled,
                 paused=state.smoking_paused,
@@ -549,7 +571,8 @@ def run_preview(
                 f"| SMOKE {smoking_model_name}",
                 f"STREAM ONLINE | age {age_ms:.0f}ms | reconnects {stats.reconnects}",
                 f"Capture {capture_fps:.1f} FPS | processing {fps:.1f} FPS | {last_processing_ms:.1f} ms",
-                f"Dropped {stats.dropped_frames} | invalid {stats.invalid_frames} | confidence {state.confidence:.2f}",
+                f"Dropped {stats.dropped_frames} | invalid {stats.invalid_frames} "
+                f"| smoking confidence {state.smoking_confidence:.2f}",
             ]
             if state.mode == Mode.SMOKING:
                 smoking_status = (
@@ -719,12 +742,43 @@ def _event_history_lines(history: SmokingEventHistory) -> list[str]:
     return lines
 
 
+def _apply_remote_commands(
+    controls: ControlPanel, commands: Queue[dict[str, object]] | None
+) -> None:
+    if commands is None:
+        return
+    while True:
+        try:
+            command = commands.get_nowait()
+        except Empty:
+            return
+        try:
+            controls.apply_remote_command(command)
+        except ValueError as error:
+            print(f"control_input_error={error}", flush=True)
+
+
+def _read_control_input(commands: Queue[dict[str, object]]) -> None:
+    for line in sys.stdin:
+        if len(line) > 8192:
+            print("control_input_error=command exceeds 8192 characters", flush=True)
+            continue
+        try:
+            command = json.loads(line)
+        except json.JSONDecodeError as error:
+            print(f"control_input_error=invalid JSON: {error}", flush=True)
+            continue
+        if not isinstance(command, dict):
+            print("control_input_error=command must be a JSON object", flush=True)
+            continue
+        commands.put(command)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", nargs="?", default=None)
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
     parser.add_argument("--mode", choices=[mode.value for mode in Mode], default=None)
-    parser.add_argument("--model", default=None, help="Ultralytics Nano model path/name")
     parser.add_argument("--smoking-model", default=None, help="Optional fine-tuned smoking/cigarette YOLO weights")
     parser.add_argument("--face-backend", choices=["haar", "yunet"], default=None)
     parser.add_argument(
@@ -733,15 +787,39 @@ def main() -> int:
         default=None,
         help="YuNet face model used when --face-backend yunet",
     )
-    parser.add_argument("--confidence", type=float, default=None)
-    parser.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
+    parser.add_argument(
+        "--smoking-confidence",
+        "--confidence",
+        dest="smoking_confidence",
+        type=float,
+        default=None,
+        help="Smoking-model confidence threshold",
+    )
+    parser.add_argument("--snapshot-dir", type=Path, default=None)
+    parser.add_argument(
+        "--control-stdin",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
+    snapshot_dir = args.snapshot_dir or Path(config.snapshot_dir)
+    remote_commands = Queue[dict[str, object]]() if args.control_stdin else None
+    if remote_commands is not None:
+        threading.Thread(
+            target=_read_control_input,
+            args=(remote_commands,),
+            name="peekaboo-web-controls",
+            daemon=True,
+        ).start()
     url = args.url or config.stream.url
     mode = Mode(args.mode or config.mode)
-    cup_model = args.model or config.cup_model
-    confidence = args.confidence if args.confidence is not None else config.cup_confidence
+    smoking_confidence = (
+        args.smoking_confidence
+        if args.smoking_confidence is not None
+        else config.smoking_confidence
+    )
     smoking_model = args.smoking_model if args.smoking_model is not None else config.smoking_model
     face_backend = args.face_backend or config.face_backend
     yunet_model = args.yunet_model or Path(config.yunet_model)
@@ -752,20 +830,17 @@ def main() -> int:
         reconnect_delay=config.stream.reconnect_delay,
     )
     pipeline = DetectionPipeline(
-        cup_model=cup_model,
-        cup_confidence=confidence,
         smoking_model=smoking_model,
-        smoking_confidence=config.smoking_confidence,
+        smoking_confidence=smoking_confidence,
         face_backend=face_backend,
         yunet_model=yunet_model,
         face_detection_interval=config.face_detection_interval,
-        cup_detection_interval=config.cup_detection_interval,
         smoking_detection_interval=config.smoking_detection_interval,
     )
     camera_control = CameraControlWorker(http_torch_callback(url))
     configure_torch_callback(camera_control.submit, enabled=True)
     try:
-        run_preview(stream, pipeline, mode, args.snapshot_dir)
+        run_preview(stream, pipeline, mode, snapshot_dir, remote_commands)
     finally:
         camera_control.close()
         configure_torch_callback(None, enabled=False)

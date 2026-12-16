@@ -21,16 +21,14 @@ class StreamConfig:
 
 @dataclass(frozen=True)
 class PipelineConfig:
-    mode: str = "both"
+    mode: str = "smoking"
     face_backend: str = "haar"
     yunet_model: str = "models/face_detection_yunet_2023mar.onnx"
-    cup_model: str = "yolo11n.pt"
-    cup_confidence: float = 0.50
     smoking_model: str | None = "models/best.onnx"
     smoking_confidence: float = 0.55
     face_detection_interval: int = 1
-    cup_detection_interval: int = 1
     smoking_detection_interval: int = 1
+    snapshot_dir: str = "snapshots"
     stream: StreamConfig = StreamConfig()
 
 
@@ -94,8 +92,9 @@ def load_config(path: str | Path = "config.yaml") -> PipelineConfig:
     stream = _section(raw, "stream")
     models = _section(raw, "models")
     intervals = _section(raw, "intervals")
-    mode = _required_string(raw.get("mode", "both"), "mode")
-    if mode not in {"face", "cup", "both", "smoking"}:
+    snapshots = _section(raw, "snapshots")
+    mode = _required_string(raw.get("mode", "smoking"), "mode")
+    if mode not in {"face", "smoking"}:
         raise ValueError(f"Configuration value 'mode' is unsupported: {mode}")
     face_backend = _required_string(models.get("face_backend", "haar"), "models.face_backend")
     if face_backend not in {"haar", "yunet"}:
@@ -116,10 +115,6 @@ def load_config(path: str | Path = "config.yaml") -> PipelineConfig:
             models.get("yunet_model", "models/face_detection_yunet_2023mar.onnx"),
             "models.yunet_model",
         ),
-        cup_model=_required_string(models.get("cup_model", "yolo11n.pt"), "models.cup_model"),
-        cup_confidence=_number(
-            models.get("cup_confidence", 0.50), "models.cup_confidence", minimum=0, maximum=1
-        ),
         smoking_model=smoking_model,
         smoking_confidence=_number(
             models.get("smoking_confidence", 0.55),
@@ -128,9 +123,11 @@ def load_config(path: str | Path = "config.yaml") -> PipelineConfig:
             maximum=1,
         ),
         face_detection_interval=_interval(intervals.get("face", 1), "intervals.face"),
-        cup_detection_interval=_interval(intervals.get("cup", 1), "intervals.cup"),
         smoking_detection_interval=_interval(
             intervals.get("smoking", 1), "intervals.smoking"
+        ),
+        snapshot_dir=_required_string(
+            snapshots.get("directory", "snapshots"), "snapshots.directory"
         ),
         stream=StreamConfig(
             url=stream_url,

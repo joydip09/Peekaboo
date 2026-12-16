@@ -49,8 +49,12 @@ python/.venv/bin/pip install -r python/requirements-cuda.txt
 
 This replaces the CPU-only torch and ONNX Runtime packages only inside
 `python/.venv`; it does not install system-wide CUDA libraries. `opencv-contrib`
-is required because the custom ROI tracker uses CSRT. Ultralytics downloads
-`yolo11n.pt` on its first cup-model use if the model is not already present.
+is required because the custom ROI tracker uses CSRT. Ultralytics remains
+available for inference with a locally supplied custom smoking model.
+
+> **Discontinued setup note:** Earlier releases used Ultralytics to download
+> `yolo11n.pt` for cup detection. Cup detection and that model are no longer
+> part of the current application.
 
 Optional model files are local and ignored:
 
@@ -112,20 +116,13 @@ python/.venv/bin/python python/detection_pipeline.py \
     http://192.168.10.93/stream
 ```
 
-The default mode is `both`. Other modes are:
+The active modes are `face` and `smoking`; the configuration's default is
+`smoking`.
 
 ```text
 # Face detection and tracking
 python/.venv/bin/python python/detection_pipeline.py \
     http://192.168.10.93/stream --mode face
-
-# COCO cup detection/tracking
-python/.venv/bin/python python/detection_pipeline.py \
-    http://192.168.10.93/stream --mode cup
-
-# Face plus cup detection
-python/.venv/bin/python python/detection_pipeline.py \
-    http://192.168.10.93/stream --mode both
 
 # Face-context smoking cues and debounced smoking state
 python/.venv/bin/python python/detection_pipeline.py \
@@ -135,6 +132,39 @@ python/.venv/bin/python python/detection_pipeline.py \
 
 When no URL is supplied, the URL in `config.yaml` is used. Command-line values
 override YAML values. `--help` shows all supported options.
+
+> **Discontinued historical commands:** The former `both` default and these
+> `cup`/`both` examples are retained for context only. They are rejected by
+> the current pipeline:
+>
+> ```text
+> # Former default mode: both
+> # COCO cup detection/tracking
+> python/.venv/bin/python python/detection_pipeline.py \
+>     http://192.168.10.93/stream --mode cup
+>
+> # Former face-plus-cup mode
+> python/.venv/bin/python python/detection_pipeline.py \
+>     http://192.168.10.93/stream --mode both
+> ```
+
+## Local graphical launcher
+
+For a browser-based configuration and runtime panel, run from the project root:
+
+```text
+python/.venv/bin/python python/control_panel.py
+```
+
+The launcher binds to `127.0.0.1:8765` and opens the browser. Edit the existing
+`config.yaml` settings for the stream, models, mode, confidence, detector
+intervals, timeouts, and snapshot directory, then save and start the pipeline.
+Settings are validated before the config file is atomically replaced. The
+dashboard can send live mode/confidence, overlay, smoking, snapshot, and torch
+controls, and displays recent process output, snapshots, and smoking events.
+The annotated preview and ROI selection still use OpenCV windows. Use
+`--port` to choose another local port or `--no-browser` to suppress automatic
+browser opening. The command-line pipeline remains supported.
 
 ## 7. Choose Haar or YuNet
 
@@ -200,9 +230,19 @@ and lighting changes.
 ```yaml
 intervals:
   face: 1
-  cup: 1
   smoking: 1
 ```
+
+> **Discontinued historical configuration:** Older versions also accepted
+> `intervals.cup`; it is shown below only to preserve the old configuration
+> reference and is not accepted by the current parser.
+>
+> ```yaml
+> intervals:
+>   face: 1
+>   cup: 1
+>   smoking: 1
+> ```
 
 A value of two runs that detector every other processed frame. Face tracking
 continues between face detections. Custom smoking detections are reused between

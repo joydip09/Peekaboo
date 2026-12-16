@@ -5,6 +5,10 @@ still require dedicated data, soak, or hardware testing remain unchecked.
 
 **Project Objective:** Improve Peekaboo as a local, real-time smoking detection system using ESP32-CAM for video acquisition and a local computer for image processing.
 
+**Current detection modes:** The application supports `face` and `smoking`.
+Cup detection/tracking, cup-model configuration, and the `cup`/`both` modes are
+discontinued. Historical references are retained and labeled in the docs.
+
 **Development Philosophy:** Preserve the existing architecture and core functionality. Improve what already exists before introducing new features. Prioritize detection accuracy, processing speed, low latency, stability, and usability.
 
 ---
@@ -153,6 +157,8 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 - [x] Improve camera control responsiveness.
 - [x] Prevent HTTP requests from blocking the detection loop.
 - [x] Organize camera controls and detection controls.
+- [x] Add a local browser launcher for pipeline configuration, start/stop,
+      live controls, snapshots, and event history.
 - [ ] Add an in-preview model/configuration picker; startup selection remains
       via YAML/CLI.
 - [x] Allow detection features to be enabled or disabled independently.

@@ -14,7 +14,8 @@ class ConfigTests(unittest.TestCase):
 
     def test_missing_file_uses_safe_defaults(self):
         config = load_config(Path(tempfile.gettempdir()) / "peekaboo-missing-config.yaml")
-        self.assertEqual(config.cup_confidence, 0.50)
+        self.assertEqual(config.mode, "smoking")
+        self.assertEqual(config.smoking_confidence, 0.55)
         self.assertEqual(config.smoking_detection_interval, 1)
 
 

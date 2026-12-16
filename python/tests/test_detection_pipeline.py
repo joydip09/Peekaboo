@@ -14,11 +14,11 @@ class DetectionPipelineTests(unittest.TestCase):
     def test_relative_offset_uses_frame_center(self):
         self.assertEqual(relative_offset((640, 480), (400, 300)), (80, 60))
 
-    def test_mode_cycle_supports_face_cup_both(self):
-        self.assertEqual([m.value for m in Mode], ["face", "cup", "both", "smoking"])
+    def test_only_face_and_smoking_modes_are_available(self):
+        self.assertEqual([m.value for m in Mode], ["face", "smoking"])
 
     def test_detection_center_is_integer(self):
-        detection = Detection("cup", 0.83, (10, 20, 31, 41))
+        detection = Detection("face", 0.83, (10, 20, 31, 41))
         self.assertEqual(detection.center, (25, 40))
 
     def test_tracking_status_names_are_stable(self):
@@ -28,12 +28,12 @@ class DetectionPipelineTests(unittest.TestCase):
         )
 
     def test_detection_can_carry_a_persistent_tracker_id(self):
-        detection = Detection("cup", 0.83, (10, 20, 31, 41), track_id=7)
+        detection = Detection("face", 0.83, (10, 20, 31, 41), track_id=7)
         self.assertEqual(detection.track_id, 7)
 
     def test_control_state_defaults_are_safe(self):
         state = ControlState()
-        self.assertEqual(state.mode, Mode.BOTH)
+        self.assertEqual(state.mode, Mode.SMOKING)
         self.assertTrue(state.overlays)
         self.assertFalse(state.save_snapshot)
 

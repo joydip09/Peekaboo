@@ -7,6 +7,10 @@ runs all face detection, face tracking, cigarette/smoke cue detection, smoking
 state logic, rendering, and snapshot handling. The ESP32 firmware is not an AI
 inference device.
 
+> **Current modes:** `face` and `smoking`. Cup detection/tracking and the
+> `cup`/`both` modes have been discontinued. Retained historical details below
+> are marked and are not current setup or runtime instructions.
+
 This README is the setup and operator guide. For the complete technical
 context, read these documents in order:
 
@@ -31,7 +35,11 @@ Setup and configuration
        python/.venv/bin/pip install -r python/requirements.txt
 
 3. The default PC packages use CPU-only PyTorch, OpenCV contrib for CSRT, and
-   Ultralytics YOLO Nano. The first cup run downloads `yolo11n.pt`.
+   Ultralytics for optional custom smoking models.
+
+   > **Discontinued setup note:** Earlier releases used Ultralytics YOLO Nano
+   > for cup detection and downloaded `yolo11n.pt`. The cup detector and its
+   > model are no longer part of the current runtime.
 4. For the verified RTX 4050/CUDA 13.2 setup, install the optional CUDA
    profile into this virtual environment:
 
@@ -79,8 +87,11 @@ face tracker assigns stable IDs, smooths bounding boxes, and holds tracks for
 four missed frames. This keeps tracking more continuous while turning your
 head sideways.
 
-The ESP32 performs capture and MJPEG transport only. Face detection, cup
-tracking, custom pen/ROI tracking, and smoking cues run on the PC.
+The ESP32 performs capture and MJPEG transport only. Face detection, custom
+pen/ROI tracking, and smoking cues run on the PC.
+
+> **Discontinued historical note:** Earlier versions also ran cup tracking on
+> the PC. Cup detection/tracking has since been removed.
 
 Phase 2 face backends
 ---------------------
@@ -145,8 +156,12 @@ ID.
 If the configured file is absent, the component emits a clear runtime warning
 and uses an OpenCV temporal motion/low-detail plume heuristic. This fallback is
 only a visual cue and is not a definitive smoking classifier; it cannot
-reliably identify a cigarette in a static frame. Existing cup and custom
-pen/ROI modes remain unchanged.
+reliably identify a cigarette in a static frame. The custom pen/ROI workflow
+remains available.
+
+> **Discontinued historical note:** The previous guide stated that existing
+> cup and custom pen/ROI modes remained unchanged. Cup detection and its mode
+> were subsequently discontinued; the custom pen/ROI workflow remains.
 
 Smoking state debounce
 ----------------------
@@ -171,19 +186,28 @@ Phase 3 pipeline configuration and performance
 -----------------------------------------------
 The PC pipeline now loads `config.yaml` from the project directory. It contains
 the stream URL, model paths, confidence values, stream timeouts, and detector
-intervals. Command-line options override the corresponding YAML values:
+intervals, and snapshot directory. Command-line options override the
+corresponding YAML values:
 
     python/.venv/bin/python python/detection_pipeline.py \
         --config config.yaml --mode smoking
 
-Face, cup, and custom-model smoking inference intervals default to `1`, which
+Face and custom-model smoking inference intervals default to `1`, which
 preserves the previous every-frame behavior. For a faster but less frequently
 updated detector, set an interval such as:
 
     intervals:
       face: 2
-      cup: 2
       smoking: 2
+
+> **Discontinued historical configuration:** Older versions also accepted a
+> cup interval, as in this former example. It is not accepted by the current
+> configuration.
+>
+>     intervals:
+>       face: 2
+>       cup: 2
+>       smoking: 2
 
 Face tracking continues on skipped face-detection frames, and the smoking
 controller continues to decay state on every processed frame. Cached smoking
@@ -193,13 +217,29 @@ avoids multiplying one prediction into several smoking hits. Use interval
 values greater than one only after checking small-cigarette and fast-motion
 behavior in the intended scene.
 
+### Local graphical control panel
+
+Start the browser-based local launcher from the project root:
+
+```text
+python/.venv/bin/python python/control_panel.py
+```
+
+It opens `http://127.0.0.1:8765/`, where you can edit and validate camera,
+model, confidence, interval, timeout, and snapshot settings, then start or stop
+the existing pipeline. Live mode/confidence, overlays, smoking controls,
+snapshot capture, and camera torch can also be changed there. The annotated
+preview and ROI/target tools remain in the existing OpenCV windows. The page
+shows recent pipeline output, snapshots, and smoking-event history. It binds
+only to localhost; ESP32 firmware setup and flashing remain separate.
+
 `detection_pipeline.py` now orchestrates the PC runtime. Shared records and
 box geometry live in `python/detection_types.py`, face/object inference in
 `python/detectors.py`, face/ROI tracking in `python/tracking.py`, smoking
 evidence in `python/smoking_detector.py`, rendering in
 `python/rendering.py`, and YAML loading in `python/config.py`. The existing
 pipeline imports remain available for compatibility; the ESP32 firmware and
-preview controls are unchanged.
+OpenCV preview remain available alongside the local launcher.
 
 ### Controlled CPU benchmark
 
@@ -239,16 +279,17 @@ samples coarse. Results are inference-throughput tests, not accuracy tests.
 | Backend/workload | CPU: mean / p95, FPS, CPU load | CUDA: mean / p95, FPS, CPU load | CUDA GPU utilization / peak memory |
 |---|---:|---:|---:|
 | ONNX `best.onnx`, preprocessed 640x640 tensor | 26.44 / 27.60 ms, 37.81 FPS, 799% | 4.16 / 4.59 ms, 240.44 FPS, 102% | 12.2% mean (19% max) / 622.5 MiB |
-| PyTorch `yolo11n.pt`, 640x480 `predict()` | 41.32 / 42.72 ms, 24.20 FPS, 799% | 4.92 / 5.47 ms, 203.20 FPS, 100% | 0.7% mean (2% max) / 588.5 MiB |
+| **Discontinued cup workload:** PyTorch `yolo11n.pt`, 640x480 `predict()` | 41.32 / 42.72 ms, 24.20 FPS, 799% | 4.92 / 5.47 ms, 203.20 FPS, 100% | 0.7% mean (2% max) / 588.5 MiB |
 
 These are not accuracy comparisons, and the two workload rows are not directly
 comparable because the ONNX row times the preprocessed model input while the
 PyTorch row includes the Ultralytics prediction path. Both GPU sessions were
 confirmed active: PyTorch reported CUDA 13.2 and ONNX Runtime selected
 `CUDAExecutionProvider`; an ONNX inference completed successfully. No
-labelled-data accuracy or live-camera latency claim is made. The application's
-default cup detector also resolved to `cuda:0`, and the smoking ONNX path
-reported `CUDAExecutionProvider`.
+labelled-data accuracy or live-camera latency claim is made. At the time of
+this historical benchmark, the default cup detector resolved to `cuda:0`, and
+the smoking ONNX path reported `CUDAExecutionProvider`. Cup inference is no
+longer part of the application.
 
 #### Phase 5 recorded-frame validation
 
@@ -297,13 +338,18 @@ Controls
 The preview uses separate `Detection controls` and `Camera controls` windows.
 Detection settings include:
 
-- Mode: face, cup, both, or smoking
-- Confidence: live YOLO and smoking-model threshold; the default is 0.50
+- Mode: face or smoking
+- Smoking confidence: live custom smoking-model threshold; the default is 0.55
 - Overlays: show/hide boxes, labels, and crosshairs
 - Save snapshot: saves the next annotated frame
 - Smoking enabled / paused toggles
 - Smoking hits and cooldown trackbars for debounce sensitivity
 - Reset smoking flag and Snapshot on Quit toggles
+
+> **Discontinued historical controls:** Earlier versions listed `cup` and
+> `both` modes and exposed a general YOLO confidence slider. The current
+> launcher and pipeline offer only face/smoking modes and a smoking confidence
+> control.
 
 The camera window contains the torch slider. HTTP torch changes are sent by a
 bounded background worker, so a slow camera response does not stall inference.
@@ -367,8 +413,12 @@ Measured against the live board at 640x480, current firmware settings
 - Network rate: approximately 2.14 Mbit/s
 - Stream decode alone: approximately 8.5% of one CPU core
 - OpenCV Haar face detection: approximately 9.55 FPS on this PC
-- YOLO Nano cup tracking: approximately 21.97 FPS on this PC
-- Face + cup tracking sequentially: approximately 6.77 FPS
+
+> **Discontinued historical benchmarks:** The following measurements were
+> from the removed cup detector and face-plus-cup pipeline:
+>
+> - YOLO Nano cup tracking: approximately 21.97 FPS on this PC
+> - Face + cup tracking sequentially: approximately 6.77 FPS
 
 Baseline before Phase 1 used synchronous acquisition and processing:
 
@@ -396,6 +446,11 @@ Recommended OV2640 settings
 JPEG quality uses the usual ESP32 convention: lower number means better
 quality and larger frames.
 
+> **Discontinued historical tuning advice:** The first two recommendations
+> below originally referred to cup tracking. Cup-specific tuning is no longer
+> applicable; use the current face/smoking pipeline and validate image detail
+> for the intended scene.
+
 - Smooth face/cup tracking: `FRAMESIZE_QVGA` (320x240), `jpeg_quality=12..15`,
   `fb_count=2`, PSRAM buffers. This reduces bandwidth and detector CPU load.
 - General-purpose balance: `FRAMESIZE_VGA` (640x480), `jpeg_quality=12..15`.
@@ -412,10 +467,13 @@ Common fixes
   and ensure the PC and ESP32 are on the same 2.4 GHz network.
 - Stale video: the PC now drops stale frames with the latest-frame buffer;
   lower to QVGA or raise JPEG quality number if processing still cannot keep up.
-- False faces: keep the face mode selected, use the default stricter cascade
-  settings, improve lighting, and avoid very low cup confidence values.
-- False cups: increase the Confidence slider above 0.50 or switch to face mode.
-  COCO YOLO does not contain a pen class; use `r` for pens.
+- False faces: use face mode, keep the default stricter cascade settings, and
+  improve lighting.
+
+> **Discontinued historical fixes:** Older versions advised increasing the
+> confidence slider for false cup detections and using the COCO detector for
+> cups. That detector and advice are no longer applicable. The former guide
+> also noted that COCO YOLO had no pen class and advised using `r` for pens.
 - CSRT unavailable: install from `python/requirements.txt`; it requires
   `opencv-contrib-python`, not only `opencv-python`.
 - Torch does not illuminate: test

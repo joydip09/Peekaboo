@@ -94,7 +94,7 @@ def http_torch_callback(stream_url: str) -> Callable[[int], None]:
 
     def send(level: int) -> None:
         try:
-            with urlopen(f"{base}/torch?level={int(level)}", timeout=0.75) as response:
+            with urlopen(f"{base}/torch?level={int(level)}", timeout=2.0) as response:
                 response.read(128)
         except (OSError, URLError) as error:
             print(f"torch_control_error={error}", flush=True)
@@ -131,6 +131,11 @@ def relative_offset(
     return center[0] - width // 2, center[1] - height // 2
 
 
+def _flip_bbox(bbox: tuple[int, int, int, int], frame_width: int) -> tuple[int, int, int, int]:
+    x, y, width, height = bbox
+    return frame_width - x - width, y, width, height
+
+
 class FaceDetector:
     """OpenCV Haar face detector with a normalized heuristic score.
 
@@ -139,22 +144,36 @@ class FaceDetector:
     probability threshold equivalent to a neural detector confidence.
     """
 
-    def __init__(self, scale_factor: float = 1.1, min_neighbors: int = 8, min_size: int = 80) -> None:
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        self.cascade = cv2.CascadeClassifier(cascade_path)
+    def __init__(
+        self,
+        scale_factor: float = 1.1,
+        min_neighbors: int = 8,
+        min_size: int = 80,
+        profile_min_neighbors: int = 5,
+    ) -> None:
+        frontal_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        profile_path = cv2.data.haarcascades + "haarcascade_profileface.xml"
+        self.cascade = cv2.CascadeClassifier(frontal_path)
+        self.profile_cascade = cv2.CascadeClassifier(profile_path)
         if self.cascade.empty():
-            raise RuntimeError(f"Could not load face cascade: {cascade_path}")
+            raise RuntimeError(f"Could not load face cascade: {frontal_path}")
         self.scale_factor = scale_factor
         self.min_neighbors = min_neighbors
+        self.profile_min_neighbors = profile_min_neighbors
         self.min_size = (min_size, min_size)
 
-    def detect(self, frame: np.ndarray) -> list[Detection]:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        rectangles, _, weights = self.cascade.detectMultiScale3(
+    def _detect_cascade(
+        self,
+        cascade: cv2.CascadeClassifier,
+        gray: np.ndarray,
+        min_neighbors: int,
+    ) -> list[Detection]:
+        if cascade.empty():
+            return []
+        rectangles, _, weights = cascade.detectMultiScale3(
             gray,
             scaleFactor=self.scale_factor,
-            minNeighbors=self.min_neighbors,
+            minNeighbors=min_neighbors,
             minSize=self.min_size,
             flags=cv2.CASCADE_SCALE_IMAGE,
             outputRejectLevels=True,
@@ -166,6 +185,108 @@ class FaceDetector:
             x, y, width, height = (int(value) for value in rectangle)
             detections.append(Detection("face", score, (x, y, width, height)))
         return detections
+
+    @staticmethod
+    def _deduplicate(detections: Iterable[Detection], iou_threshold: float = 0.45) -> list[Detection]:
+        kept: list[Detection] = []
+        for candidate in sorted(detections, key=lambda item: item.confidence, reverse=True):
+            if all(_bbox_iou(candidate.bbox, prior.bbox) < iou_threshold for prior in kept):
+                kept.append(candidate)
+        return kept
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        detections = self._detect_cascade(self.cascade, gray, self.min_neighbors)
+        detections.extend(
+            self._detect_cascade(self.profile_cascade, gray, self.profile_min_neighbors)
+        )
+
+        # The profile cascade is direction-specific. Detect on a horizontal
+        # flip too, then map boxes back into source-frame coordinates.
+        flipped = cv2.flip(gray, 1)
+        for detection in self._detect_cascade(
+            self.profile_cascade, flipped, self.profile_min_neighbors
+        ):
+            detections.append(
+                Detection(
+                    detection.label,
+                    detection.confidence,
+                    _flip_bbox(detection.bbox, frame.shape[1]),
+                )
+            )
+        return self._deduplicate(detections)
+
+
+def _bbox_iou(first: tuple[int, int, int, int], second: tuple[int, int, int, int]) -> float:
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    x0, y0 = max(ax, bx), max(ay, by)
+    x1, y1 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    intersection = max(0, x1 - x0) * max(0, y1 - y0)
+    union = aw * ah + bw * bh - intersection
+    return intersection / union if union else 0.0
+
+
+@dataclass
+class _FaceTrackState:
+    detection: Detection
+    missed: int = 0
+
+
+class FaceTrackManager:
+    """Smooth Haar detections and hold stable IDs across short missed frames."""
+
+    def __init__(
+        self,
+        *,
+        iou_threshold: float = 0.20,
+        max_missed: int = 4,
+        smoothing: float = 0.65,
+    ) -> None:
+        self.iou_threshold = iou_threshold
+        self.max_missed = max(0, int(max_missed))
+        self.smoothing = float(np.clip(smoothing, 0.0, 1.0))
+        self._next_id = 1
+        self._tracks: dict[int, _FaceTrackState] = {}
+
+    def update(self, detections: Iterable[Detection]) -> list[Detection]:
+        candidates = list(detections)
+        unmatched = set(self._tracks)
+        output: list[Detection] = []
+        for candidate in candidates:
+            best_id = None
+            best_overlap = self.iou_threshold
+            for track_id in unmatched:
+                overlap = _bbox_iou(candidate.bbox, self._tracks[track_id].detection.bbox)
+                if overlap > best_overlap:
+                    best_id, best_overlap = track_id, overlap
+            if best_id is None:
+                best_id = self._next_id
+                self._next_id += 1
+                tracked = Detection(candidate.label, candidate.confidence, candidate.bbox, best_id)
+                self._tracks[best_id] = _FaceTrackState(tracked)
+            else:
+                unmatched.remove(best_id)
+                old = self._tracks[best_id].detection
+                alpha = self.smoothing
+                bbox = (
+                    int(round((1.0 - alpha) * old.bbox[0] + alpha * candidate.bbox[0])),
+                    int(round((1.0 - alpha) * old.bbox[1] + alpha * candidate.bbox[1])),
+                    int(round((1.0 - alpha) * old.bbox[2] + alpha * candidate.bbox[2])),
+                    int(round((1.0 - alpha) * old.bbox[3] + alpha * candidate.bbox[3])),
+                )
+                tracked = Detection(candidate.label, candidate.confidence, bbox, best_id)
+                self._tracks[best_id] = _FaceTrackState(tracked)
+            output.append(tracked)
+
+        for track_id in unmatched:
+            state = self._tracks[track_id]
+            state.missed += 1
+            if state.missed <= self.max_missed:
+                output.append(state.detection)
+            else:
+                self._tracks.pop(track_id, None)
+        return output
 
 
 class CupDetector:
@@ -251,6 +372,7 @@ class DetectionPipeline:
         smoking_confidence: float = 0.55,
     ) -> None:
         self.face_detector = face_detector or FaceDetector()
+        self.face_tracker = FaceTrackManager()
         self.cup_detector = cup_detector
         self.cup_model = cup_model
         self.cup_confidence = cup_confidence
@@ -306,10 +428,13 @@ class DetectionPipeline:
             )
         return self.smoking_detector
 
+    def _tracked_faces(self, frame: np.ndarray) -> list[Detection]:
+        return self.face_tracker.update(self.face_detector.detect(frame))
+
     def detect(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
         detections: list[Detection] = []
         if mode in (Mode.FACE, Mode.BOTH):
-            detections.extend(self.face_detector.detect(frame))
+            detections.extend(self._tracked_faces(frame))
         if mode in (Mode.CUP, Mode.BOTH):
             detections.extend(self._get_cup_detector().detect(frame))
         return detections
@@ -318,12 +443,12 @@ class DetectionPipeline:
         """Run detectors while preserving YOLO tracker IDs for cups."""
         detections: list[Detection] = []
         if mode in (Mode.FACE, Mode.BOTH):
-            detections.extend(self.face_detector.detect(frame))
+            detections.extend(self._tracked_faces(frame))
         if mode in (Mode.CUP, Mode.BOTH):
             detections.extend(self._get_cup_detector().track(frame))
         if mode == Mode.SMOKING:
             smoking = self._get_smoking_detector()
-            faces = self.face_detector.detect(frame)
+            faces = self._tracked_faces(frame)
             smoking.configure_debounce(
                 min_hits=self.smoking_min_hits,
                 clear_after_frames=self.smoking_clear_frames,

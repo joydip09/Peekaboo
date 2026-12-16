@@ -39,6 +39,13 @@ Run the PC pipeline
     python/.venv/bin/python python/detection_pipeline.py \
         http://<assigned-ip>/stream
 
+The face display now uses multi-angle detection: frontal Haar, the OpenCV
+profile-face cascade, and profile detection on a horizontally flipped frame for
+the opposite side. Overlapping results are deduplicated, then a lightweight IoU
+face tracker assigns stable IDs, smooths bounding boxes, and holds tracks for
+four missed frames. This keeps tracking more continuous while turning your
+head sideways.
+
 The ESP32 performs capture and MJPEG transport only. Face detection, cup
 tracking, custom pen/ROI tracking, and smoking cues run on the PC.
 
@@ -206,6 +213,7 @@ Common fixes
   `opencv-contrib-python`, not only `opencv-python`.
 - Torch does not illuminate: test
   `http://<assigned-ip>/torch?level=100`; a successful JSON response confirms
-  the control path. GPIO4 is the verified AI-Thinker flash-LED pin.
+  the control path. The firmware now services `/torch` while `/stream` remains
+  connected. GPIO4 is the verified AI-Thinker flash-LED pin.
 - Upload failure: check that `/dev/ttyUSB0` exists, close serial monitors, and
   use the FT232R adapter's boot/reset wiring or hold GPIO0 low during upload.

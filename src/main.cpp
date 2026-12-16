@@ -128,6 +128,8 @@ void sendTorchResponse(WiFiClient& client, int level) {
   client.printf("{\"torch_level\":%d}\n", level);
 }
 
+void serveClient(WiFiClient& client);
+
 void streamMjpeg(WiFiClient& client) {
   client.println("HTTP/1.1 200 OK");
   client.print("Content-Type: multipart/x-mixed-replace; boundary=");
@@ -137,6 +139,12 @@ void streamMjpeg(WiFiClient& client) {
   client.println();
 
   while (client.connected()) {
+    // Keep the control endpoint responsive while the long-lived MJPEG
+    // connection is occupying the main HTTP server loop.
+    WiFiClient controlClient = server.accept();
+    if (controlClient) {
+      serveClient(controlClient);
+    }
     camera_fb_t* frame = esp_camera_fb_get();
     if (frame == nullptr) {
       Serial.println("Camera frame capture failed");

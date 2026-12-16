@@ -56,11 +56,15 @@ pre{white-space:pre-wrap;max-height:240px;overflow:auto;background:#111b23;paddi
 .snapshots{display:flex;gap:.7rem;overflow:auto}.snapshots a{color:#b5c2cc}
 .snapshots img{display:block;width:150px;height:100px;object-fit:cover;border-radius:5px}
 details{margin-top:.7rem}footer{color:#9baab4;margin:2rem 0}
+.preview-shell{position:relative;width:100%;max-width:960px;aspect-ratio:4/3;margin:0 auto;background:#080e13}
+#previewImage{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#previewCanvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#previewCanvas.selecting{pointer-events:auto;cursor:crosshair;touch-action:none}
 </style>
 </head>
 <body>
 <h1>Peekaboo</h1>
-<p>Configure and launch local detection. The annotated preview and its ROI tools open in OpenCV.</p>
+<p>Configure and launch local detection. The annotated preview and ROI tools stay in this browser.</p>
 <section>
   <h2>Pipeline configuration</h2>
   <div class="grid">
@@ -85,6 +89,20 @@ details{margin-top:.7rem}footer{color:#9baab4;margin:2rem 0}
   <small>Saved settings take effect the next time the pipeline starts. Paths are relative to the project root unless absolute.</small>
 </section>
 <section>
+  <h2>Detection preview</h2>
+  <p id="previewState">Start the pipeline to view the live preview.</p>
+  <div class="preview-shell">
+    <img id="previewImage" alt="Annotated detection preview">
+    <canvas id="previewCanvas" aria-label="Draw a region of interest"></canvas>
+  </div>
+  <div class="actions">
+    <button id="selectRoi" class="secondary">Select ROI</button>
+    <button id="clearRoi" class="secondary">Clear ROI</button>
+    <button id="nextTarget" class="secondary">Next target</button>
+  </div>
+  <small>Choose Select ROI, then drag a rectangle over the preview. Stop the pipeline to close it.</small>
+</section>
+<section>
   <h2>Live controls</h2>
   <div class="grid">
     <label>Live mode<select id="liveMode"><option>face</option><option>smoking</option></select></label>
@@ -102,7 +120,7 @@ details{margin-top:.7rem}footer{color:#9baab4;margin:2rem 0}
     <button id="saveSnapshot" class="secondary">Save snapshot now</button>
     <button id="resetSmoking" class="secondary">Reset smoking flag</button>
   </div>
-  <small>These controls are also available in the OpenCV control windows. Use that preview for ROI selection and target highlighting.</small>
+  <small>Changes apply while the pipeline is running. ROI selection and target cycling use the preview above.</small>
 </section>
 <section>
   <h2>Runtime status</h2>
@@ -196,15 +214,51 @@ function setLiveControls(data) {
   $("snapshotOnFlag").checked = data.snapshot_on_quit_smoking;
   $("torchLevel").value = data.torch_level;
 }
+let liveControlsDirty = false;
+for (const field of [
+  $("liveMode"), $("liveSmokingConfidence"), $("overlays"), $("smokingEnabled"),
+  $("smokingPaused"), $("smokingHits"), $("smokingCooldown"), $("snapshotOnFlag"),
+  $("torchLevel")
+]) {
+  field.addEventListener("input", () => { liveControlsDirty = true; });
+  field.addEventListener("change", () => { liveControlsDirty = true; });
+}
 function renderStatus(data) {
   $("state").textContent = data.running
     ? `Pipeline running (PID ${data.pid})`
     : data.returncode === null ? "Pipeline stopped" : `Pipeline stopped (exit ${data.returncode})`;
+  $("selectRoi").disabled = !data.running;
+  $("clearRoi").disabled = !data.running;
+  $("nextTarget").disabled = !data.running;
+  const preview = $("previewImage");
+  if (!preview.dataset.resizeHandlerInstalled) {
+    preview.addEventListener("load", () => {
+      if (preview.naturalWidth && preview.naturalHeight) {
+        preview.parentElement.style.aspectRatio =
+          `${preview.naturalWidth} / ${preview.naturalHeight}`;
+        resizePreviewCanvas();
+      }
+    });
+    preview.dataset.resizeHandlerInstalled = "true";
+  }
+  if (data.running && data.preview_url) {
+    $("previewState").textContent = "Live annotated preview";
+    if (preview.dataset.previewUrl !== data.preview_url) {
+      preview.dataset.previewUrl = data.preview_url;
+      preview.src = data.preview_url;
+    }
+  } else {
+    $("previewState").textContent = data.running
+      ? "Starting browser preview…"
+      : "Start the pipeline to view the live preview.";
+    preview.removeAttribute("src");
+    delete preview.dataset.previewUrl;
+  }
   $("performance").textContent = data.performance
     ? Object.entries(data.performance).map(([key,value]) => `${key}: ${value}`).join(" | ")
     : "Waiting for performance data…";
   $("logs").textContent = data.logs.join("");
-  if (data.live_controls && Object.keys(data.live_controls).length) {
+  if (!liveControlsDirty && data.live_controls && Object.keys(data.live_controls).length) {
     setLiveControls({...readLiveControls(), ...data.live_controls});
   }
   const events = $("events");
@@ -254,10 +308,97 @@ async function action(button, callback) {
   catch (error) { showMessage(error.message, true); }
   finally { button.disabled = false; await refresh(); }
 }
+const previewCanvas = $("previewCanvas");
+const previewContext = previewCanvas.getContext("2d");
+let roiDrawing = false;
+let roiStart = null;
+let roiCurrent = null;
+function resizePreviewCanvas() {
+  const rect = previewCanvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  previewCanvas.width = Math.max(1, Math.round(rect.width * ratio));
+  previewCanvas.height = Math.max(1, Math.round(rect.height * ratio));
+  previewContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+function previewPoint(event) {
+  const rect = previewCanvas.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(rect.width, event.clientX - rect.left)),
+    y: Math.max(0, Math.min(rect.height, event.clientY - rect.top))
+  };
+}
+function drawRoiSelection(point) {
+  const rect = previewCanvas.getBoundingClientRect();
+  previewContext.clearRect(0, 0, rect.width, rect.height);
+  if (!roiStart || !point) return;
+  const left = Math.min(roiStart.x, point.x);
+  const top = Math.min(roiStart.y, point.y);
+  const width = Math.abs(point.x - roiStart.x);
+  const height = Math.abs(point.y - roiStart.y);
+  previewContext.fillStyle = "rgba(80, 190, 255, .18)";
+  previewContext.strokeStyle = "#50beff";
+  previewContext.lineWidth = 2;
+  previewContext.fillRect(left, top, width, height);
+  previewContext.strokeRect(left, top, width, height);
+}
+function setRoiDrawing(enabled) {
+  roiDrawing = enabled;
+  roiStart = null;
+  roiCurrent = null;
+  previewCanvas.classList.toggle("selecting", enabled);
+  const rect = previewCanvas.getBoundingClientRect();
+  previewContext.clearRect(0, 0, rect.width, rect.height);
+  $("selectRoi").textContent = enabled ? "Cancel ROI selection" : "Select ROI";
+  showMessage(enabled ? "Drag a rectangle over the preview." : "");
+}
+previewCanvas.addEventListener("pointerdown", event => {
+  if (!roiDrawing) return;
+  event.preventDefault();
+  roiStart = previewPoint(event);
+  roiCurrent = roiStart;
+  previewCanvas.setPointerCapture(event.pointerId);
+  drawRoiSelection(roiCurrent);
+});
+previewCanvas.addEventListener("pointermove", event => {
+  if (!roiDrawing || !roiStart) return;
+  roiCurrent = previewPoint(event);
+  drawRoiSelection(roiCurrent);
+});
+previewCanvas.addEventListener("pointerup", event => {
+  if (!roiDrawing || !roiStart) return;
+  roiCurrent = previewPoint(event);
+  const rect = previewCanvas.getBoundingClientRect();
+  const left = Math.min(roiStart.x, roiCurrent.x) / rect.width;
+  const top = Math.min(roiStart.y, roiCurrent.y) / rect.height;
+  const width = Math.abs(roiCurrent.x - roiStart.x) / rect.width;
+  const height = Math.abs(roiCurrent.y - roiStart.y) / rect.height;
+  setRoiDrawing(false);
+  if (width <= 0 || height <= 0) {
+    showMessage("Draw a non-empty ROI rectangle.", true);
+    return;
+  }
+  action($("selectRoi"), async () => {
+    await request("/api/control", {roi_selection:[left, top, width, height]});
+    showMessage("ROI selected.");
+  });
+});
+previewCanvas.addEventListener("pointercancel", () => setRoiDrawing(false));
+window.addEventListener("resize", resizePreviewCanvas);
+resizePreviewCanvas();
+$("selectRoi").onclick = () => setRoiDrawing(!roiDrawing);
+$("clearRoi").onclick = () => action($("clearRoi"), async () => {
+  const data = await request("/api/control", {roi_clear:true});
+  showMessage(data.message);
+});
+$("nextTarget").onclick = () => action($("nextTarget"), async () => {
+  const data = await request("/api/control", {target_cycle:true});
+  showMessage(data.message);
+});
 $("saveConfig").onclick = () => action($("saveConfig"), saveConfig);
 $("start").onclick = () => action($("start"), async () => {
   await saveConfig();
   const data = await request("/api/start", {});
+  liveControlsDirty = false;
   showMessage(data.message);
 });
 $("stop").onclick = () => action($("stop"), async () => {
@@ -265,7 +406,9 @@ $("stop").onclick = () => action($("stop"), async () => {
   showMessage(data.message);
 });
 $("applyLive").onclick = () => action($("applyLive"), async () => {
-  const data = await request("/api/control", readLiveControls());
+  const controls = readLiveControls();
+  const data = await request("/api/control", controls);
+  liveControlsDirty = JSON.stringify(readLiveControls()) !== JSON.stringify(controls);
   showMessage(data.message);
 });
 $("saveSnapshot").onclick = () => action($("saveSnapshot"), async () => {
@@ -345,6 +488,7 @@ def _normalize_control_command(command: dict[str, Any]) -> dict[str, Any]:
         "mode", "smoking_confidence", "overlays", "save_snapshot", "smoking_enabled",
         "smoking_paused", "smoking_min_hits", "smoking_clear_frames",
         "smoking_reset", "snapshot_on_quit_smoking", "torch_level",
+        "roi_selection", "roi_clear", "target_cycle",
     }
     unknown = set(command) - allowed
     if unknown:
@@ -359,9 +503,21 @@ def _normalize_control_command(command: dict[str, Any]) -> dict[str, Any]:
         normalized["smoking_confidence"] = _number(
             command["smoking_confidence"], "smoking_confidence", minimum=0.01, maximum=0.99
         )
+    if "roi_selection" in command:
+        selection = command["roi_selection"]
+        if not isinstance(selection, (list, tuple)) or len(selection) != 4:
+            raise ValueError("roi_selection must contain four normalized numbers")
+        values = [
+            _number(value, f"roi_selection[{index}]", minimum=0, maximum=1)
+            for index, value in enumerate(selection)
+        ]
+        x, y, width, height = values
+        if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
+            raise ValueError("roi_selection must fit inside the preview")
+        normalized["roi_selection"] = values
     for name in (
         "overlays", "save_snapshot", "smoking_enabled", "smoking_paused",
-        "smoking_reset", "snapshot_on_quit_smoking",
+        "smoking_reset", "snapshot_on_quit_smoking", "roi_clear", "target_cycle",
     ):
         if name in command:
             if type(command[name]) is not bool:
@@ -392,6 +548,7 @@ class PipelineProcess:
         self._performance: dict[str, str] = {}
         self._live_controls: dict[str, Any] = {}
         self._reader: threading.Thread | None = None
+        self._preview_url: str | None = None
 
     def config(self) -> dict[str, Any]:
         return _form_config(load_config(self.config_path))
@@ -467,6 +624,7 @@ class PipelineProcess:
                 "--snapshot-dir",
                 config.snapshot_dir,
                 "--control-stdin",
+                "--web-preview",
             ]
             process = subprocess.Popen(
                 command,
@@ -482,6 +640,7 @@ class PipelineProcess:
             self.process = process
             self._logs.clear()
             self._performance.clear()
+            self._preview_url = None
             self._live_controls = {
                 "mode": config.mode,
                 "smoking_confidence": config.smoking_confidence,
@@ -508,6 +667,8 @@ class PipelineProcess:
         for line in process.stdout:
             with self._lock:
                 self._logs.append(line)
+                if line.startswith("preview_url="):
+                    self._preview_url = line.partition("=")[2].strip()
                 if line.startswith("performance "):
                     values = {}
                     for item in line.split()[1:]:
@@ -528,7 +689,13 @@ class PipelineProcess:
             except (BrokenPipeError, OSError) as error:
                 raise RuntimeError(f"Could not send controls to the pipeline: {error}") from error
             for name, value in normalized.items():
-                if name not in {"save_snapshot", "smoking_reset"}:
+                if name not in {
+                    "save_snapshot",
+                    "smoking_reset",
+                    "roi_selection",
+                    "roi_clear",
+                    "target_cycle",
+                }:
                     self._live_controls[name] = value
 
     def stop(self) -> str:
@@ -567,6 +734,7 @@ class PipelineProcess:
                 "performance": dict(self._performance),
                 "logs": list(self._logs)[-30:],
                 "live_controls": dict(self._live_controls),
+                "preview_url": self._preview_url if running else None,
             }
 
     def _snapshot_directory(self) -> Path:

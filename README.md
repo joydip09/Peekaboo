@@ -229,9 +229,12 @@ It opens `http://127.0.0.1:8765/`, where you can edit and validate camera,
 model, confidence, interval, timeout, and snapshot settings, then start or stop
 the existing pipeline. Live mode/confidence, overlays, smoking controls,
 snapshot capture, and camera torch can also be changed there. The annotated
-preview and ROI/target tools remain in the existing OpenCV windows. The page
-shows recent pipeline output, snapshots, and smoking-event history. It binds
-only to localhost; ESP32 firmware setup and flashing remain separate.
+preview, ROI selection, and target cycling are integrated into the same page;
+the browser-launched pipeline does not open OpenCV windows. The page also shows
+recent pipeline output, snapshots, and smoking-event history. It binds only to
+localhost; ESP32 firmware setup and flashing remain separate.
+Use **Apply live controls** to send the current selections to the running
+pipeline.
 
 `detection_pipeline.py` now orchestrates the PC runtime. Shared records and
 box geometry live in `python/detection_types.py`, face/object inference in
@@ -239,7 +242,7 @@ box geometry live in `python/detection_types.py`, face/object inference in
 evidence in `python/smoking_detector.py`, rendering in
 `python/rendering.py`, and YAML loading in `python/config.py`. The existing
 pipeline imports remain available for compatibility; the ESP32 firmware and
-OpenCV preview remain available alongside the local launcher.
+native OpenCV preview remain available for direct command-line pipeline runs.
 
 ### Controlled CPU benchmark
 
@@ -333,9 +336,11 @@ PyTorch and ONNX formats. See:
 - https://huggingface.co/Enos-123/smoking-detection
 - https://www.camthink.ai/developer-center/models/smoking-detection-yolov11/
 
-Controls
---------
-The preview uses separate `Detection controls` and `Camera controls` windows.
+Direct command-line controls
+----------------------------
+When `detection_pipeline.py` is launched directly, its native preview uses
+separate `Detection controls` and `Camera controls` windows. The browser
+launcher instead keeps the preview and ROI/target controls in its page.
 Detection settings include:
 
 - Mode: face or smoking

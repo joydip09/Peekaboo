@@ -40,6 +40,7 @@ try:
         draw_status_panel,
     )
     from .tracking import FaceTrackManager, RoiTracker
+    from .web_preview import WebPreview
 except ImportError:  # Allow: python python/detection_pipeline.py
     from detection_types import Detection, TrackingStatus as TrackingStatus
     from detectors import FaceDetector
@@ -53,6 +54,7 @@ except ImportError:  # Allow: python python/detection_pipeline.py
         draw_status_panel,
     )
     from tracking import FaceTrackManager, RoiTracker
+    from web_preview import WebPreview
 
 
 class Mode(str, Enum):
@@ -73,6 +75,9 @@ class ControlState:
     smoking_clear_frames: int = 20
     smoking_reset: bool = False
     snapshot_on_quit_smoking: bool = True
+    roi_selection: tuple[float, float, float, float] | None = None
+    roi_clear: bool = False
+    target_cycle: bool = False
 
 
 TARGET_OFFSET_CALLBACK_ENABLED = False
@@ -181,6 +186,30 @@ def relative_offset(
 
     width, height = frame_size
     return center[0] - width // 2, center[1] - height // 2
+
+
+def _apply_roi_selection(
+    state: ControlState, roi: RoiTracker, frame: np.ndarray
+) -> None:
+    selection = state.roi_selection
+    state.roi_selection = None
+    if selection is None:
+        return
+    x, y, width, height = selection
+    frame_height, frame_width = frame.shape[:2]
+    left = min(frame_width - 1, math.floor(x * frame_width))
+    top = min(frame_height - 1, math.floor(y * frame_height))
+    right = min(frame_width, math.ceil((x + width) * frame_width))
+    bottom = min(frame_height, math.ceil((y + height) * frame_height))
+    try:
+        selected = roi.select_bbox(
+            frame, (left, top, max(1, right - left), max(1, bottom - top))
+        )
+    except (RuntimeError, cv2.error) as error:
+        print(f"roi_error={error}", flush=True)
+        return
+    if not selected:
+        print("roi_error=selected ROI is empty", flush=True)
 
 
 class DetectionPipeline:
@@ -314,9 +343,12 @@ class ControlPanel:
     WINDOW = "Detection controls"
     CAMERA_WINDOW = "Camera controls"
 
-    def __init__(self, state: ControlState) -> None:
+    def __init__(self, state: ControlState, *, show_window: bool = True) -> None:
         self.state = state
+        self.show_window = show_window
         self._last_torch = state.torch_level
+        if not self.show_window:
+            return
         cv2.namedWindow(self.WINDOW, cv2.WINDOW_NORMAL)
         cv2.namedWindow(self.CAMERA_WINDOW, cv2.WINDOW_NORMAL)
         cv2.createTrackbar("Mode 0=face 1=smoking", self.WINDOW, list(Mode).index(state.mode), len(Mode) - 1, lambda _: None)
@@ -345,10 +377,38 @@ class ControlPanel:
             "snapshot_on_quit_smoking": ("Snapshot on Quit 0/1", self.WINDOW),
             "torch_level": ("Torch %", self.CAMERA_WINDOW),
         }
-        unknown = set(command) - set(trackbars)
+        special_controls = {"roi_selection", "roi_clear", "target_cycle"}
+        unknown = set(command) - set(trackbars) - special_controls
         if unknown:
             raise ValueError(f"Unknown live control(s): {', '.join(sorted(unknown))}")
         for name, value in command.items():
+            if name == "roi_selection":
+                if not isinstance(value, (list, tuple)) or len(value) != 4:
+                    raise ValueError("roi_selection must contain four normalized numbers")
+                if any(
+                    isinstance(item, bool)
+                    or not isinstance(item, (int, float))
+                    or not math.isfinite(float(item))
+                    for item in value
+                ):
+                    raise ValueError("roi_selection values must be finite numbers")
+                x, y, width, height = (float(item) for item in value)
+                if (
+                    not 0 <= x < 1
+                    or not 0 <= y < 1
+                    or width <= 0
+                    or height <= 0
+                    or x + width > 1
+                    or y + height > 1
+                ):
+                    raise ValueError("roi_selection must fit inside the preview")
+                self.state.roi_selection = (x, y, width, height)
+                continue
+            if name in {"roi_clear", "target_cycle"}:
+                if type(value) is not bool:
+                    raise ValueError(f"{name} must be a boolean")
+                setattr(self.state, name, value)
+                continue
             if name == "mode":
                 if not isinstance(value, str):
                     raise ValueError("mode must be a string")
@@ -356,17 +416,20 @@ class ControlPanel:
                     position = list(Mode).index(Mode(value))
                 except ValueError as error:
                     raise ValueError(f"Unsupported mode: {value}") from error
+                self.state.mode = Mode(value)
             elif name == "smoking_confidence":
                 if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise ValueError("smoking_confidence must be numeric")
                 confidence = float(value)
                 if not math.isfinite(confidence) or not 0.01 <= confidence <= 0.99:
                     raise ValueError("smoking_confidence must be between 0.01 and 0.99")
+                self.state.smoking_confidence = confidence
                 position = round(confidence * 100)
             elif name in {"overlays", "save_snapshot", "smoking_enabled", "smoking_paused",
                           "smoking_reset", "snapshot_on_quit_smoking"}:
                 if type(value) is not bool:
                     raise ValueError(f"{name} must be a boolean")
+                setattr(self.state, name, value)
                 position = int(value)
             elif name in {"smoking_min_hits", "smoking_clear_frames", "torch_level"}:
                 if type(value) is not int:
@@ -375,13 +438,20 @@ class ControlPanel:
                 minimum = 0 if name == "torch_level" else 1
                 if not minimum <= value <= maximum:
                     raise ValueError(f"{name} must be between {minimum} and {maximum}")
+                setattr(self.state, name, value)
                 position = value
             else:
                 raise ValueError(f"Unsupported live control: {name}")
-            trackbar, window = trackbars[name]
-            cv2.setTrackbarPos(trackbar, window, position)
+            if self.show_window:
+                trackbar, window = trackbars[name]
+                cv2.setTrackbarPos(trackbar, window, position)
 
     def read(self) -> ControlState:
+        if not self.show_window:
+            if self.state.torch_level != self._last_torch:
+                self._last_torch = self.state.torch_level
+                set_torch_level(self.state.torch_level)
+            return self.state
         mode_index = cv2.getTrackbarPos("Mode 0=face 1=smoking", self.WINDOW)
         smoking_confidence = max(
             0.01, cv2.getTrackbarPos("Smoking confidence %", self.WINDOW) / 100.0
@@ -404,16 +474,19 @@ class ControlPanel:
         return self.state
 
     def reset_snapshot_button(self) -> None:
-        cv2.setTrackbarPos("Save snapshot", self.WINDOW, 0)
+        if self.show_window:
+            cv2.setTrackbarPos("Save snapshot", self.WINDOW, 0)
         self.state.save_snapshot = False
 
     def reset_smoking_button(self) -> None:
-        cv2.setTrackbarPos("Reset smoking flag", self.WINDOW, 0)
+        if self.show_window:
+            cv2.setTrackbarPos("Reset smoking flag", self.WINDOW, 0)
         self.state.smoking_reset = False
 
     def close(self) -> None:
-        cv2.destroyWindow(self.WINDOW)
-        cv2.destroyWindow(self.CAMERA_WINDOW)
+        if self.show_window:
+            cv2.destroyWindow(self.WINDOW)
+            cv2.destroyWindow(self.CAMERA_WINDOW)
 
 
 
@@ -423,13 +496,15 @@ def run_preview(
     mode: Mode = Mode.SMOKING,
     snapshot_dir: Path = Path("snapshots"),
     remote_commands: Queue[dict[str, object]] | None = None,
+    web_preview: bool = False,
 ) -> None:
-    """Run the preview and control panel with runtime-adjustable settings."""
+    """Run the pipeline with native controls or a browser-hosted preview."""
 
     window = "Peekaboo | t:target h:history r:select ROI x:clear q/ESC:quit"
     state = ControlState(mode=mode, smoking_confidence=pipeline.smoking_confidence)
-    controls = ControlPanel(state)
+    controls = ControlPanel(state, show_window=not web_preview)
     roi = RoiTracker()
+    preview_server: WebPreview | None = None
     history = SmokingEventHistory(snapshot_dir / "smoking_events.jsonl")
     history_visible = False
     last_report = 0.0
@@ -440,6 +515,7 @@ def run_preview(
     last_stats_time = fps_started
     last_decoded_frames = 0
     last_sequence = -1
+    last_frame_shape = (480, 640)
     last_processing_ms = 0.0
     previous_quit_flag = False
     smoking_flags: dict[int, bool] = {}
@@ -451,6 +527,9 @@ def run_preview(
     )
 
     try:
+        if web_preview:
+            preview_server = WebPreview()
+            print(f"preview_url={preview_server.url}", flush=True)
         stream.start()
         while True:
             packet = stream.read_latest(after_sequence=last_sequence, timeout=0.1)
@@ -458,7 +537,7 @@ def run_preview(
                 _apply_remote_commands(controls, remote_commands)
                 state = controls.read()
                 stats = stream.stats
-                waiting = np.zeros((360, 640, 3), dtype=np.uint8)
+                waiting = np.zeros((*last_frame_shape, 3), dtype=np.uint8)
                 draw_status_panel(
                     waiting,
                     [
@@ -469,17 +548,29 @@ def run_preview(
                     accent=(0, 165, 255),
                     history_lines=_event_history_lines(history) if history_visible else (),
                 )
-                cv2.imshow(window, waiting)
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
-                    break
-                if key == ord("h"):
-                    history_visible = not history_visible
+                if preview_server is not None:
+                    preview_server.publish(waiting)
+                else:
+                    cv2.imshow(window, waiting)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        break
+                    if key == ord("h"):
+                        history_visible = not history_visible
+                if state.roi_clear:
+                    roi.clear()
+                    state.roi_clear = False
                 continue
             last_sequence = packet.sequence
+            last_frame_shape = packet.image.shape[:2]
             processing_start = time.monotonic()
             _apply_remote_commands(controls, remote_commands)
             state = controls.read()
+            if state.roi_clear:
+                roi.clear()
+                state.roi_clear = False
+            if state.roi_selection is not None:
+                _apply_roi_selection(state, roi, packet.image)
             pipeline.set_smoking_confidence(state.smoking_confidence)
             pipeline.configure_smoking(
                 enabled=state.smoking_enabled,
@@ -536,6 +627,10 @@ def run_preview(
             target_keys = list(target_points)
             if selected_target not in target_points:
                 selected_target = target_keys[0] if target_keys else None
+            if state.target_cycle and target_keys:
+                current = target_keys.index(selected_target) if selected_target in target_keys else -1
+                selected_target = target_keys[(current + 1) % len(target_keys)]
+                state.target_cycle = False
 
             if state.overlays:
                 draw_detections(frame, detections, selected_target)
@@ -619,7 +714,10 @@ def run_preview(
                 accent_line=4 if state.mode == Mode.SMOKING else 0,
                 history_lines=_event_history_lines(history) if history_visible else (),
             )
-            cv2.imshow(window, frame)
+            if preview_server is not None:
+                preview_server.publish(frame)
+            else:
+                cv2.imshow(window, frame)
 
             if selected_target in target_points:
                 _, _, (dx, dy) = target_points[selected_target]
@@ -693,37 +791,45 @@ def run_preview(
                 )
             previous_quit_flag = smoking_flag
 
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            if key == ord("s"):
-                state.smoking_enabled = not state.smoking_enabled
-                cv2.setTrackbarPos("Smoking enabled 0/1", controls.WINDOW, int(state.smoking_enabled))
-            elif key == ord("p"):
-                state.smoking_paused = not state.smoking_paused
-                cv2.setTrackbarPos("Pause smoking 0/1", controls.WINDOW, int(state.smoking_paused))
-            elif key == ord("z"):
-                pipeline.reset_smoking_flag()
-                previous_quit_flag = False
-            elif key == ord("["):
-                state.smoking_min_hits = max(1, state.smoking_min_hits - 1)
-                cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
-            elif key == ord("]"):
-                state.smoking_min_hits = min(10, state.smoking_min_hits + 1)
-                cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
-            elif key == ord("h"):
-                history_visible = not history_visible
-            elif key == ord("t") and target_keys:
-                current = target_keys.index(selected_target) if selected_target in target_keys else -1
-                selected_target = target_keys[(current + 1) % len(target_keys)]
-            if key == ord("r"):
-                roi.select(packet.image, window)
-            elif key == ord("x"):
-                roi.clear()
+            if preview_server is None:
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("s"):
+                    state.smoking_enabled = not state.smoking_enabled
+                    cv2.setTrackbarPos("Smoking enabled 0/1", controls.WINDOW, int(state.smoking_enabled))
+                elif key == ord("p"):
+                    state.smoking_paused = not state.smoking_paused
+                    cv2.setTrackbarPos("Pause smoking 0/1", controls.WINDOW, int(state.smoking_paused))
+                elif key == ord("z"):
+                    pipeline.reset_smoking_flag()
+                    previous_quit_flag = False
+                elif key == ord("["):
+                    state.smoking_min_hits = max(1, state.smoking_min_hits - 1)
+                    cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
+                elif key == ord("]"):
+                    state.smoking_min_hits = min(10, state.smoking_min_hits + 1)
+                    cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
+                elif key == ord("h"):
+                    history_visible = not history_visible
+                elif key == ord("t") and target_keys:
+                    current = target_keys.index(selected_target) if selected_target in target_keys else -1
+                    selected_target = target_keys[(current + 1) % len(target_keys)]
+                if key == ord("r"):
+                    roi.select(packet.image, window)
+                elif key == ord("x"):
+                    roi.clear()
     finally:
-        stream.stop()
-        controls.close()
-        cv2.destroyAllWindows()
+        try:
+            stream.stop()
+        finally:
+            try:
+                controls.close()
+            finally:
+                if preview_server is not None:
+                    preview_server.close()
+                else:
+                    cv2.destroyAllWindows()
 
 
 def _event_history_lines(history: SmokingEventHistory) -> list[str]:
@@ -801,6 +907,11 @@ def main() -> int:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        "--web-preview",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -840,7 +951,14 @@ def main() -> int:
     camera_control = CameraControlWorker(http_torch_callback(url))
     configure_torch_callback(camera_control.submit, enabled=True)
     try:
-        run_preview(stream, pipeline, mode, snapshot_dir, remote_commands)
+        run_preview(
+            stream,
+            pipeline,
+            mode,
+            snapshot_dir,
+            remote_commands,
+            web_preview=args.web_preview,
+        )
     finally:
         camera_control.close()
         configure_torch_callback(None, enabled=False)

@@ -159,6 +159,8 @@ Accuracy claims remain blocked on labelled frontal/profile and smoking footage.
 - [x] Organize camera controls and detection controls.
 - [x] Add a local browser launcher for pipeline configuration, start/stop,
       live controls, snapshots, and event history.
+- [x] Show the annotated detection preview and ROI/target controls in the
+      browser without opening native OpenCV windows.
 - [ ] Add an in-preview model/configuration picker; startup selection remains
       via YAML/CLI.
 - [x] Allow detection features to be enabled or disabled independently.

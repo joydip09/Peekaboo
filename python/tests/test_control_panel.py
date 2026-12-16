@@ -16,7 +16,7 @@ from python.control_panel import (
     PipelineProcess,
     _normalize_control_command,
 )
-from python.detection_pipeline import ControlPanel
+from python.detection_pipeline import ControlPanel, ControlState
 
 
 class ControlPanelTests(unittest.TestCase):
@@ -64,20 +64,36 @@ class ControlPanelTests(unittest.TestCase):
 
     def test_live_control_payload_is_validated(self):
         normalized = _normalize_control_command(
-            {"mode": "smoking", "smoking_confidence": 0.6, "torch_level": 40}
+            {
+                "mode": "smoking",
+                "smoking_confidence": 0.6,
+                "torch_level": 40,
+                "roi_selection": [0.1, 0.2, 0.3, 0.4],
+            }
         )
         self.assertEqual(
             normalized,
-            {"mode": "smoking", "smoking_confidence": 0.6, "torch_level": 40},
+            {
+                "mode": "smoking",
+                "smoking_confidence": 0.6,
+                "torch_level": 40,
+                "roi_selection": [0.1, 0.2, 0.3, 0.4],
+            },
         )
         with self.assertRaises(ValueError):
             _normalize_control_command({"mode": "unsupported"})
         with self.assertRaises(ValueError):
             _normalize_control_command({"smoking_paused": "false"})
+        with self.assertRaises(ValueError):
+            _normalize_control_command({"roi_selection": [0.9, 0.9, 0.2, 0.2]})
 
     def test_remote_controls_update_opencv_trackbars(self):
-        panel = ControlPanel.__new__(ControlPanel)
-        with patch("python.detection_pipeline.cv2.setTrackbarPos") as set_trackbar:
+        with (
+            patch("python.detection_pipeline.cv2.namedWindow"),
+            patch("python.detection_pipeline.cv2.createTrackbar"),
+            patch("python.detection_pipeline.cv2.setTrackbarPos") as set_trackbar,
+        ):
+            panel = ControlPanel(ControlState())
             panel.apply_remote_command(
                 {"mode": "smoking", "save_snapshot": True, "torch_level": 40}
             )
@@ -87,11 +103,40 @@ class ControlPanelTests(unittest.TestCase):
         self.assertIn(("Save snapshot", panel.WINDOW, 1), calls)
         self.assertIn(("Torch %", panel.CAMERA_WINDOW, 40), calls)
 
+    def test_headless_controls_update_state_without_opening_windows(self):
+        state = ControlState()
+        with (
+            patch("python.detection_pipeline.cv2.namedWindow") as named_window,
+            patch("python.detection_pipeline.cv2.createTrackbar") as create_trackbar,
+        ):
+            panel = ControlPanel(state, show_window=False)
+            panel.apply_remote_command(
+                {
+                    "mode": "face",
+                    "smoking_confidence": 0.7,
+                    "smoking_enabled": False,
+                    "roi_selection": [0.1, 0.2, 0.3, 0.4],
+                    "target_cycle": True,
+                }
+            )
+            result = panel.read()
+
+        self.assertEqual(result.mode.value, "face")
+        self.assertEqual(result.smoking_confidence, 0.7)
+        self.assertFalse(result.smoking_enabled)
+        self.assertEqual(result.roi_selection, (0.1, 0.2, 0.3, 0.4))
+        self.assertTrue(result.target_cycle)
+        named_window.assert_not_called()
+        create_trackbar.assert_not_called()
+
     def test_pipeline_manager_starts_and_stops_cleanly(self):
         class FakeProcess:
             pid = 1234
             stdin = io.StringIO()
-            stdout = io.StringIO("performance capture_fps=20.0 processing_fps=18.0\n")
+            stdout = io.StringIO(
+                "preview_url=http://127.0.0.1:4321/preview.mjpg\n"
+                "performance capture_fps=20.0 processing_fps=18.0\n"
+            )
             returncode = None
 
             def poll(self):
@@ -109,6 +154,12 @@ class ControlPanelTests(unittest.TestCase):
             process = FakeProcess()
             with patch("python.control_panel.subprocess.Popen", return_value=process) as popen:
                 self.assertEqual(manager.start(), process.pid)
+                manager._reader.join(timeout=1.0)
+                self.assertIn("--web-preview", popen.call_args.args[0])
+                self.assertEqual(
+                    manager.status()["preview_url"],
+                    "http://127.0.0.1:4321/preview.mjpg",
+                )
                 self.assertEqual(manager.stop(), "Pipeline stopped")
 
             self.assertEqual(process.signal, signal.SIGINT)
@@ -133,6 +184,13 @@ class ControlPanelTests(unittest.TestCase):
                 )
                 self.assertIn(
                     '<select id="liveMode"><option>face</option><option>smoking</option></select>',
+                    page,
+                )
+                self.assertIn('<img id="previewImage"', page)
+                self.assertIn('id="selectRoi"', page)
+                self.assertIn("let liveControlsDirty = false", page)
+                self.assertIn(
+                    "if (!liveControlsDirty && data.live_controls && Object.keys(data.live_controls).length)",
                     page,
                 )
 

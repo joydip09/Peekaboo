@@ -189,10 +189,21 @@ class RoiTracker:
         x, y, width, height = cv2.selectROI(
             window, frame, fromCenter=False, showCrosshair=True
         )
-        if width <= 0 or height <= 0:
+        return self.select_bbox(frame, (x, y, width, height))
+
+    def select_bbox(
+        self, frame: np.ndarray, bbox: tuple[int, int, int, int]
+    ) -> bool:
+        x, y, width, height = (int(value) for value in bbox)
+        frame_height, frame_width = frame.shape[:2]
+        x = max(0, min(x, frame_width))
+        y = max(0, min(y, frame_height))
+        width = max(0, min(width, frame_width - x))
+        height = max(0, min(height, frame_height - y))
+        if width == 0 or height == 0:
             return False
         self._tracker = self._new_tracker()
-        self._bbox = (int(x), int(y), int(width), int(height))
+        self._bbox = (x, y, width, height)
         self._tracker.init(frame, self._bbox)
         self.status = TrackingStatus.DETECTED
         self._fresh = True

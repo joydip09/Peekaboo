@@ -15,7 +15,8 @@ Software:
 
 - Python 3.12 or a compatible Python 3 environment;
 - PlatformIO CLI for firmware work;
-- OpenCV GUI support for the preview window;
+- a browser for the local dashboard (OpenCV GUI support is only needed for
+  direct command-line preview windows);
 - an available `/dev/ttyUSB*` or `/dev/ttyACM*` serial device.
 
 The verified development machine used `/dev/ttyUSB0`, an FT232R adapter, an
@@ -162,9 +163,12 @@ intervals, timeouts, and snapshot directory, then save and start the pipeline.
 Settings are validated before the config file is atomically replaced. The
 dashboard can send live mode/confidence, overlay, smoking, snapshot, and torch
 controls, and displays recent process output, snapshots, and smoking events.
-The annotated preview and ROI selection still use OpenCV windows. Use
+Use **Apply live controls** to send the current selections.
+The annotated preview, ROI selection, and target cycling are integrated into
+the same page; the dashboard-launched pipeline runs without OpenCV windows.
+Direct command-line pipeline runs still use the native OpenCV preview. Use
 `--port` to choose another local port or `--no-browser` to suppress automatic
-browser opening. The command-line pipeline remains supported.
+browser opening.
 
 ## 7. Choose Haar or YuNet
 

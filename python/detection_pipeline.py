@@ -30,6 +30,7 @@ class Mode(str, Enum):
     FACE = "face"
     CUP = "cup"
     BOTH = "both"
+    SMOKING = "smoking"
 
 
 @dataclass
@@ -39,6 +40,12 @@ class ControlState:
     overlays: bool = True
     torch_level: int = 0
     save_snapshot: bool = False
+    smoking_enabled: bool = True
+    smoking_paused: bool = False
+    smoking_min_hits: int = 5
+    smoking_clear_frames: int = 20
+    smoking_reset: bool = False
+    snapshot_on_quit_smoking: bool = True
 
 
 TARGET_OFFSET_CALLBACK_ENABLED = False
@@ -240,11 +247,21 @@ class DetectionPipeline:
         cup_detector: CupDetector | None = None,
         cup_model: str = "yolo11n.pt",
         cup_confidence: float = 0.50,
+        smoking_model: str | None = None,
+        smoking_confidence: float = 0.55,
     ) -> None:
         self.face_detector = face_detector or FaceDetector()
         self.cup_detector = cup_detector
         self.cup_model = cup_model
         self.cup_confidence = cup_confidence
+        self.smoking_model = smoking_model
+        self.smoking_confidence = smoking_confidence
+        self.smoking_detector = None
+        self.last_smoking_result = None
+        self.smoking_enabled = True
+        self.smoking_paused = False
+        self.smoking_min_hits = 5
+        self.smoking_clear_frames = 20
 
     def _get_cup_detector(self) -> CupDetector:
         if self.cup_detector is None:
@@ -254,8 +271,40 @@ class DetectionPipeline:
 
     def set_confidence(self, confidence: float) -> None:
         self.cup_confidence = float(np.clip(confidence, 0.01, 0.99))
+        self.smoking_confidence = self.cup_confidence
         if self.cup_detector is not None:
             self.cup_detector.confidence = self.cup_confidence
+        if self.smoking_detector is not None:
+            self.smoking_detector.confidence = self.smoking_confidence
+
+    def configure_smoking(
+        self, *, enabled: bool, paused: bool, min_hits: int, clear_after_frames: int
+    ) -> None:
+        self.smoking_enabled = bool(enabled)
+        self.smoking_paused = bool(paused)
+        self.smoking_min_hits = max(1, int(min_hits))
+        self.smoking_clear_frames = max(1, int(clear_after_frames))
+        if self.smoking_detector is not None:
+            self.smoking_detector.configure_debounce(
+                min_hits=min_hits, clear_after_frames=clear_after_frames
+            )
+
+    def reset_smoking_flag(self) -> None:
+        if self.smoking_detector is not None:
+            self.smoking_detector.reset_smoking_flag()
+        self.last_smoking_result = None
+
+    def _get_smoking_detector(self):
+        if self.smoking_detector is None:
+            try:
+                from .smoking_detector import SmokingDetector
+            except ImportError:
+                from smoking_detector import SmokingDetector
+
+            self.smoking_detector = SmokingDetector(
+                self.smoking_model, confidence=self.smoking_confidence
+            )
+        return self.smoking_detector
 
     def detect(self, frame: np.ndarray, mode: Mode) -> list[Detection]:
         detections: list[Detection] = []
@@ -272,6 +321,26 @@ class DetectionPipeline:
             detections.extend(self.face_detector.detect(frame))
         if mode in (Mode.CUP, Mode.BOTH):
             detections.extend(self._get_cup_detector().track(frame))
+        if mode == Mode.SMOKING:
+            smoking = self._get_smoking_detector()
+            faces = self.face_detector.detect(frame)
+            smoking.configure_debounce(
+                min_hits=self.smoking_min_hits,
+                clear_after_frames=self.smoking_clear_frames,
+            )
+            if not self.smoking_enabled or self.smoking_paused:
+                self.last_smoking_result = None
+                return faces
+            result = smoking.update(frame, faces)
+            self.last_smoking_result = result
+            detections.extend(
+                Detection("face", face.confidence, face.bbox, track_id=face.track_id)
+                for face in result.face_tracks
+            )
+            detections.extend(
+                Detection(item.label, item.confidence, item.bbox, track_id=item.face_id)
+                for item in result.detections
+            )
         return detections
 
 
@@ -351,20 +420,32 @@ class ControlPanel:
         self.state = state
         self._last_torch = state.torch_level
         cv2.namedWindow(self.WINDOW, cv2.WINDOW_NORMAL)
-        cv2.createTrackbar("Mode 0=face 1=cup 2=both", self.WINDOW, list(Mode).index(state.mode), 2, lambda _: None)
+        cv2.createTrackbar("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW, list(Mode).index(state.mode), len(Mode) - 1, lambda _: None)
         cv2.createTrackbar("Confidence %", self.WINDOW, int(state.confidence * 100), 99, lambda _: None)
         cv2.createTrackbar("Overlays 0/1", self.WINDOW, int(state.overlays), 1, lambda _: None)
         cv2.createTrackbar("Save snapshot", self.WINDOW, 0, 1, lambda _: None)
+        cv2.createTrackbar("Smoking enabled 0/1", self.WINDOW, int(state.smoking_enabled), 1, lambda _: None)
+        cv2.createTrackbar("Pause smoking 0/1", self.WINDOW, int(state.smoking_paused), 1, lambda _: None)
+        cv2.createTrackbar("Smoking hits", self.WINDOW, state.smoking_min_hits, 10, lambda _: None)
+        cv2.createTrackbar("Smoking cooldown", self.WINDOW, state.smoking_clear_frames, 60, lambda _: None)
+        cv2.createTrackbar("Reset smoking flag", self.WINDOW, 0, 1, lambda _: None)
+        cv2.createTrackbar("Snapshot on Quit 0/1", self.WINDOW, int(state.snapshot_on_quit_smoking), 1, lambda _: None)
         cv2.createTrackbar("Torch %", self.WINDOW, state.torch_level, 100, lambda _: None)
 
     def read(self) -> ControlState:
-        mode_index = cv2.getTrackbarPos("Mode 0=face 1=cup 2=both", self.WINDOW)
+        mode_index = cv2.getTrackbarPos("Mode 0=face 1=cup 2=both 3=smoking", self.WINDOW)
         confidence = max(0.01, cv2.getTrackbarPos("Confidence %", self.WINDOW) / 100.0)
         torch_level = cv2.getTrackbarPos("Torch %", self.WINDOW)
         self.state.mode = list(Mode)[min(mode_index, len(Mode) - 1)]
         self.state.confidence = confidence
         self.state.overlays = bool(cv2.getTrackbarPos("Overlays 0/1", self.WINDOW))
         self.state.save_snapshot = bool(cv2.getTrackbarPos("Save snapshot", self.WINDOW))
+        self.state.smoking_enabled = bool(cv2.getTrackbarPos("Smoking enabled 0/1", self.WINDOW))
+        self.state.smoking_paused = bool(cv2.getTrackbarPos("Pause smoking 0/1", self.WINDOW))
+        self.state.smoking_min_hits = max(1, cv2.getTrackbarPos("Smoking hits", self.WINDOW))
+        self.state.smoking_clear_frames = max(1, cv2.getTrackbarPos("Smoking cooldown", self.WINDOW))
+        self.state.smoking_reset = bool(cv2.getTrackbarPos("Reset smoking flag", self.WINDOW))
+        self.state.snapshot_on_quit_smoking = bool(cv2.getTrackbarPos("Snapshot on Quit 0/1", self.WINDOW))
         if torch_level != self._last_torch:
             self._last_torch = torch_level
             self.state.torch_level = torch_level
@@ -374,6 +455,10 @@ class ControlPanel:
     def reset_snapshot_button(self) -> None:
         cv2.setTrackbarPos("Save snapshot", self.WINDOW, 0)
         self.state.save_snapshot = False
+
+    def reset_smoking_button(self) -> None:
+        cv2.setTrackbarPos("Reset smoking flag", self.WINDOW, 0)
+        self.state.smoking_reset = False
 
     def close(self) -> None:
         cv2.destroyWindow(self.WINDOW)
@@ -416,6 +501,26 @@ def draw_detections(
     return targets
 
 
+def draw_quit_smoking_overlay(frame: np.ndarray, smoking_flag: bool) -> None:
+    """Draw a high-visibility warning over the stream when smoking is flagged."""
+
+    if not smoking_flag:
+        return
+    height, width = frame.shape[:2]
+    banner_height = max(56, min(100, height // 5))
+    cv2.rectangle(frame, (0, 0), (width, banner_height), (0, 0, 180), -1)
+    cv2.putText(
+        frame,
+        "QUIT SMOKING",
+        (max(12, width // 2 - 150), max(42, banner_height - 24)),
+        cv2.FONT_HERSHEY_DUPLEX,
+        max(0.8, min(1.5, width / 500.0)),
+        (255, 255, 255),
+        3,
+        cv2.LINE_AA,
+    )
+
+
 def draw_roi(
     frame: np.ndarray,
     bbox: tuple[int, int, int, int] | None,
@@ -452,13 +557,27 @@ def run_preview(
     frame_count = 0
     fps_started = time.monotonic()
     fps = 0.0
+    previous_quit_flag = False
 
     try:
         for packet in stream.iter_frames():
             state = controls.read()
             pipeline.set_confidence(state.confidence)
+            pipeline.configure_smoking(
+                enabled=state.smoking_enabled,
+                paused=state.smoking_paused,
+                min_hits=state.smoking_min_hits,
+                clear_after_frames=state.smoking_clear_frames,
+            )
+            if state.smoking_reset:
+                pipeline.reset_smoking_flag()
+                controls.reset_smoking_button()
             frame = packet.image.copy()
             detections = pipeline.track(packet.image, state.mode)
+            smoking_result = pipeline.last_smoking_result if state.mode == Mode.SMOKING else None
+            smoking_flag = bool(smoking_result and smoking_result.smoking_flag)
+            if state.mode != Mode.SMOKING:
+                previous_quit_flag = False
             roi_bbox, roi_status = roi.update(packet.image)
 
             targets: list[tuple[str, tuple[int, int], tuple[int, int]]] = []
@@ -475,6 +594,8 @@ def run_preview(
                     x, y, box_width, box_height = roi_bbox
                     center = (x + box_width // 2, y + box_height // 2)
                     targets.append((roi.tracker_id, center, relative_offset((width, height), center)))
+
+            draw_quit_smoking_overlay(frame, smoking_flag)
 
             now = time.monotonic()
             frame_count += 1
@@ -505,16 +626,34 @@ def run_preview(
                     )
                 last_report = now
 
-            if state.save_snapshot:
+            quit_triggered = smoking_flag and not previous_quit_flag
+            if state.save_snapshot or (quit_triggered and state.snapshot_on_quit_smoking):
                 snapshot_dir.mkdir(parents=True, exist_ok=True)
                 filename = snapshot_dir / f"snapshot_{time.strftime('%Y%m%d_%H%M%S')}_{packet.sequence}.jpg"
                 if cv2.imwrite(str(filename), frame):
-                    print(f"snapshot_saved={filename}", flush=True)
-                controls.reset_snapshot_button()
+                    print(f"snapshot_saved={filename.resolve()}", flush=True)
+                if state.save_snapshot:
+                    controls.reset_snapshot_button()
+            previous_quit_flag = smoking_flag
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+            if key == ord("s"):
+                state.smoking_enabled = not state.smoking_enabled
+                cv2.setTrackbarPos("Smoking enabled 0/1", controls.WINDOW, int(state.smoking_enabled))
+            elif key == ord("p"):
+                state.smoking_paused = not state.smoking_paused
+                cv2.setTrackbarPos("Pause smoking 0/1", controls.WINDOW, int(state.smoking_paused))
+            elif key == ord("z"):
+                pipeline.reset_smoking_flag()
+                previous_quit_flag = False
+            elif key == ord("["):
+                state.smoking_min_hits = max(1, state.smoking_min_hits - 1)
+                cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
+            elif key == ord("]"):
+                state.smoking_min_hits = min(10, state.smoking_min_hits + 1)
+                cv2.setTrackbarPos("Smoking hits", controls.WINDOW, state.smoking_min_hits)
             if key == ord("r"):
                 roi.select(packet.image, window)
             elif key == ord("x"):
@@ -529,13 +668,18 @@ def main() -> int:
     parser.add_argument("url", nargs="?", default="http://192.168.10.93/stream")
     parser.add_argument("--mode", choices=[mode.value for mode in Mode], default=Mode.BOTH.value)
     parser.add_argument("--model", default="yolo11n.pt", help="Ultralytics Nano model path/name")
+    parser.add_argument("--smoking-model", default=None, help="Optional fine-tuned smoking/cigarette YOLO weights")
     parser.add_argument("--confidence", type=float, default=0.50)
     parser.add_argument("--snapshot-dir", type=Path, default=Path("snapshots"))
     args = parser.parse_args()
 
     stream = MjpegStream(args.url)
     configure_torch_callback(http_torch_callback(args.url), enabled=True)
-    pipeline = DetectionPipeline(cup_model=args.model, cup_confidence=args.confidence)
+    pipeline = DetectionPipeline(
+        cup_model=args.model,
+        cup_confidence=args.confidence,
+        smoking_model=args.smoking_model,
+    )
     run_preview(stream, pipeline, Mode(args.mode), args.snapshot_dir)
     return 0
 

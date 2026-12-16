@@ -40,26 +40,121 @@ Run the PC pipeline
         http://<assigned-ip>/stream
 
 The ESP32 performs capture and MJPEG transport only. Face detection, cup
-tracking, and custom pen/ROI tracking run on the PC.
+tracking, custom pen/ROI tracking, and smoking cues run on the PC.
+
+Smoking mode
+------------
+Select `smoking` in the mode control or run:
+
+    python/.venv/bin/python python/detection_pipeline.py \
+        http://<assigned-ip>/stream --mode smoking
+
+The PC tracks faces with stable IDs and searches a clipped context region around
+the mouth, hand-to-mouth area, and upper torso. A custom fine-tuned YOLO model
+can be supplied without changing ESP32 firmware:
+
+    ... --mode smoking --smoking-model models/smoking.pt
+
+The custom model should use labels such as `cigarette`, `smoke`, or
+`smoking_cue`.
+`.pt` and `.onnx` files are accepted by Ultralytics. Place downloaded weights
+in the gitignored project directory:
+
+    /home/joydip/Electronics/Peekaboo/models/
+
+For example:
+
+    /home/joydip/Electronics/Peekaboo/models/best.onnx
+    /home/joydip/Electronics/Peekaboo/models/smoking.pt
+
+Start smoking mode with one of those files:
+
+    python/.venv/bin/python python/detection_pipeline.py \
+        http://<assigned-ip>/stream --mode smoking \
+        --smoking-model models/best.onnx
+
+the component prints `smoking_model_loaded=... classes=...` so the class map is
+visible before inference. Results are structured as `SmokingDetection` records
+with label, bounding box, confidence, score, face ID, and optional model track
+ID.
+
+If the configured file is absent, the component emits a clear runtime warning
+and uses an OpenCV temporal motion/low-detail plume heuristic. This fallback is
+only a visual cue and is not a definitive smoking classifier; it cannot
+reliably identify a cigarette in a static frame. Existing cup and custom
+pen/ROI modes remain unchanged.
+
+Smoking state debounce
+----------------------
+Smoking evidence is aggregated independently for each tracked face. The
+stateful controller requires 5 evidence frames before raising `smoking_flag`.
+It holds the flag through brief gaps and clears it after 20 consecutive
+no-evidence frames. These conservative defaults reduce triggers from ordinary
+hand/object movement. Changes are logged once as
+`smoking_flag_change face_id=... smoking_flag=...`; the latest aggregate result
+is available as `DetectionPipeline.last_smoking_result.smoking_flag`, with
+per-face counters in `.states`.
+
+Reference implementations and model sources
+--------------------------------------------
+The integration follows the reference pattern of loading a custom Ultralytics
+model and applying it to live OpenCV frames. The reference project expects a
+local `best.onnx` file; model sources include YOLOv11 cigarette weights in
+PyTorch and ONNX formats. See:
+
+- https://github.com/alihassanml/Smoking-detection-yolo11
+- https://huggingface.co/Enos-123/smoking-detection
+- https://www.camthink.ai/developer-center/models/smoking-detection-yolov11/
 
 Controls
 --------
 The `Peekaboo controls` window provides:
 
-- Mode: face, cup, or both
-- Confidence: live YOLO cup threshold; the default is 0.50
+- Mode: face, cup, both, or smoking
+- Confidence: live YOLO and smoking-model threshold; the default is 0.50
 - Overlays: show/hide boxes, labels, and crosshairs
-- Save snapshot: saves the next annotated frame under `snapshots/`
+- Save snapshot: saves the next annotated frame
+- Smoking enabled / paused toggles
+- Smoking hits and cooldown trackbars for debounce sensitivity
+- Reset smoking flag and Snapshot on Quit toggles
 - Torch: sends `/torch?level=0..100` to the ESP32 flash LED on GPIO4
+
+When the debounced smoking flag becomes true, the live frame receives a
+prominent red `QUIT SMOKING` banner. With Snapshot on Quit enabled, one JPEG is
+saved on each false-to-true transition. Manual snapshots remain available.
 
 Preview keys:
 
+- `s`: enable/disable smoking detection
+- `p`: pause/resume smoking evaluation
+- `z`: reset the smoking flag/debounce state
+- `[` / `]`: decrease/increase required smoking hits
 - `r`: drag-select a custom target such as a pen, then press Enter
 - `x`: clear the CSRT ROI tracker
 - `q` or Escape: quit
 
-ROI status is `DETECTED`, `TRACKED`, or `LOST`, with centroid and frame-center
-offset printed to the console. Cup detections use persistent YOLO tracker IDs.
+Snapshots are written under `snapshots/` by default, at:
+
+`/home/joydip/Electronics/Peekaboo/snapshots/`
+
+The console prints the absolute path as `snapshot_saved=...`. Use
+`--snapshot-dir /absolute/path` to choose another location.
+
+Threshold tuning
+----------------
+The conservative defaults are:
+
+- Model confidence: `0.55`
+- Required evidence hits: `5`
+- Clear cooldown: `20` no-evidence frames
+- OpenCV fallback motion threshold: `0.06`
+
+For fewer false triggers, raise the Confidence trackbar, raise Smoking hits,
+or raise the fallback motion threshold in `SmokingDetector(...,
+motion_threshold=0.06)`. For more sensitivity, lower them one at a time. Keep
+at least 5 hits and 20 cooldown frames for ordinary hand/object movement unless
+you have validated a custom model on your camera view. The control-panel
+trackbars change confidence, hits, and cooldown while the stream is running.
 
 Performance audit
 -----------------

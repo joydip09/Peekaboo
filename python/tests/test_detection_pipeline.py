@@ -15,7 +15,7 @@ class DetectionPipelineTests(unittest.TestCase):
         self.assertEqual(relative_offset((640, 480), (400, 300)), (80, 60))
 
     def test_mode_cycle_supports_face_cup_both(self):
-        self.assertEqual([m.value for m in Mode], ["face", "cup", "both"])
+        self.assertEqual([m.value for m in Mode], ["face", "cup", "both", "smoking"])
 
     def test_detection_center_is_integer(self):
         detection = Detection("cup", 0.83, (10, 20, 31, 41))

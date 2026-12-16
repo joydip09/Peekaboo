@@ -7,10 +7,21 @@ from python.config import load_config
 
 class ConfigTests(unittest.TestCase):
     def test_loads_centralized_yaml_values(self):
-        config = load_config("config.yaml")
-        self.assertEqual(config.face_backend, "haar")
-        self.assertEqual(config.face_detection_interval, 1)
-        self.assertEqual(config.stream.read_timeout, 5.0)
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.yaml"
+            config_path.write_text(
+                "mode: face\n"
+                "models:\n  face_backend: yunet\n"
+                "intervals:\n  face: 3\n"
+                "stream:\n  read_timeout: 7\n",
+                encoding="utf-8",
+            )
+            config = load_config(config_path)
+
+        self.assertEqual(config.mode, "face")
+        self.assertEqual(config.face_backend, "yunet")
+        self.assertEqual(config.face_detection_interval, 3)
+        self.assertEqual(config.stream.read_timeout, 7.0)
 
     def test_missing_file_uses_safe_defaults(self):
         config = load_config(Path(tempfile.gettempdir()) / "peekaboo-missing-config.yaml")

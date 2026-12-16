@@ -24,7 +24,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install -r python/requirements-test.txt
       - name: Run pytest
-        run: pytest -q python/tests
+        run: python -m pytest -q python/tests
       - name: Run Ruff
         run: ruff check python
 
@@ -45,5 +45,14 @@ jobs:
             ${{ runner.os }}-platformio-
       - name: Install PlatformIO Core
         run: python -m pip install platformio==6.2.0
+      - name: Create compile-only Wi-Fi config
+        run: |
+          mkdir -p include
+          cat > include/secrets.h <<'EOF'
+          #pragma once
+          #define WIFI_SSID "your-2.4GHz-network"
+          #define WIFI_PASSWORD ""
+          #define WIFI_AP_PASSWORD "peekaboo-ci-only"
+          EOF
       - name: Compile ESP32-CAM firmware
         run: pio run -e esp32cam
